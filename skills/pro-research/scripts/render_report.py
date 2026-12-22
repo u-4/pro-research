@@ -1,0 +1,967 @@
+#!/usr/bin/env python3
+"""Deliver one verified report. No research, prompt registration or automatic submission."""
+import argparse
+from datetime import datetime, timezone
+import hashlib
+from html import escape, unescape
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from urllib.parse import unquote, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _core
+import report_lint
+import research_bridge
+from routing_plan import candidate_model_paths, detect_runtime, is_claude_runtime, portable_config_dirs
+
+CSS = """
+:root { color-scheme: light only; }
+* { box-sizing: border-box; }
+html, body, main, header, footer, section, article, h1, h2, h3, h4, h5, h6, p, ul, ol, li, table, thead, tbody, tr, th, td, blockquote, pre, code, button, caption, textarea {
+  background-color: #ffffff; color: #111827;
+}
+body { margin: 0; border-top: 6px solid #144681; font: 16px/1.8 system-ui, sans-serif; overflow-wrap: anywhere; }
+main { max-width: 72rem; margin: auto; padding: 2rem clamp(16px,4vw,60px) 5rem; }
+p, main > ul, main > ol, blockquote, .prompt { max-width: 52rem; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.45; scroll-margin-top: 1rem; break-after: avoid; }
+h1 { font-size: clamp(24px, 4vw, 32px); margin: 0 0 1em; letter-spacing: .02em; }
+h2 { margin: 1.65em 0 .65em; padding: .25em .6em; border-left: 5px solid #076c6a; font-size: 22px; }
+h3 { font-size: 18px; margin: 1.4em 0 .45em; }
+h4, h5, h6 { font-size: 16px; }
+ul, ol { padding-left: 1.55em; }
+li { margin: .42em 0; }
+li::marker { color: #075b63; font-weight: bold; }
+a { color: #004aa0; background-color: #ffffff; text-underline-offset: .2em; }
+a:focus-visible, button:focus-visible, .table-wrap:focus-visible { outline: 3px solid #b95100; outline-offset: 3px; }
+blockquote { margin: 1em 0; padding-left: 1em; border-left: 4px solid #af5607; }
+.table-wrap { overflow-x: auto; margin: 1.1em 0; }
+table { width: 100%; border-collapse: collapse; line-height: 1.6; }
+table, th, td, code, pre, button, caption, textarea, small { font-size: 14px; }
+td, th { min-width: 8.5em; border: 1px solid #a5b5c6; text-align: left; padding: .7em; vertical-align: top; }
+th { border-bottom: 2px solid #144681; }
+td:first-child { font-weight: 600; }
+code, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+pre, textarea { width: 100%; border: 1px solid #b3c5cd; border-radius: 6px; padding: 1em; }
+.prompt pre, .prompt code { font-family: inherit; font-size: 16px; }
+button { padding: .6em 1em; font-weight: bold; font-family: inherit; border: 2px solid #004aa0; border-radius: 6px; cursor: pointer; }
+button:hover { text-decoration: underline; }
+output { display: inline-block; margin-left: .7em; font-size: 14px; }
+@page { size: A4 portrait; margin: 14mm; }
+@page wide { size: A4 landscape; margin: 12mm; }
+@media print {
+  body { border: 0; font-size: 15px; line-height: 1.6; }
+  main { margin: 0; padding: 0; max-width: none; }
+  h1 { font-size: 24px; }
+  h2 { margin: .95em 0 .45em; font-size: 19px; page: auto; }
+  h3 { font-size: 17px; }
+  button, output, textarea { display: none !important; }
+  .table-wrap { overflow: visible; margin: 0; }
+  .wide-table-section { page: wide; }
+  h3:has(+ .wide-table-section), h3:has(+ p + .wide-table-section),
+  h3 + p:has(+ .wide-table-section) { page: wide; }
+  h2:has(+ h3 + p), p:has(+ .prompt) { break-after: avoid; }
+  h3 + p, li { break-inside: avoid; }
+  .quantity { display: inline-block; max-width: 100%; }
+  h3:has(+ p + .prompt) { margin-top: .85em; }
+  p:has(+ .prompt) { margin: .4em 0; }
+  .prompt pre { margin: .5em 0; padding: .65em; line-height: 1.5; }
+  h2:has(+ ul) + ul { margin-top: .5em; }
+  table { table-layout: fixed; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
+  th, td { min-width: 0; padding: .55em; }
+  pre, .prompt pre, .prompt code { white-space: pre-wrap; overflow: visible; max-height: none; font-size: 14px; }
+  .prompt { break-inside: avoid; }
+  p { orphans: 2; widows: 2; }
+}
+"""
+SCRIPT = """
+document.querySelectorAll('.prompt button').forEach(button => {
+  button.addEventListener('click', async () => {
+    const box = button.parentElement;
+    const value = box.querySelector('code').textContent;
+    const status = box.querySelector('output');
+    box.querySelector('textarea')?.remove();
+    try {
+      await navigator.clipboard.writeText(value);
+    } catch {
+      const field = document.createElement('textarea');
+      field.value = value;
+      field.readOnly = true;
+      field.rows = 8;
+      field.setAttribute('aria-label','質問全文');
+      box.append(field);
+      field.focus();
+      field.select();
+      let copied = false;
+      try { copied = document.execCommand('copy'); } catch {}
+      if (!copied) {
+        status.textContent = '選択した全文を手動でコピーしてください';
+        return;
+      }
+      field.remove();
+      button.focus();
+    }
+    status.textContent = 'コピーしました';
+  });
+});
+"""
+
+ALERTS = {"NOTE": "補足", "TIP": "ヒント", "IMPORTANT": "重要", "WARNING": "警告", "CAUTION": "注意"}
+HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
+LIST = re.compile(r"^( *)([-+*]|\d+[.)])\s+(.*)")
+INLINE = re.compile(r"`([^`\n]+)`|(!?)\[([^\]\n]*)\]\(([^\s()]*(?:\([^\s()]*\)[^\s()]*)*)\)"
+                    r"|\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~|\*([^*\n]+)\*|<(https://[^\s<>]+)>")
+
+
+def inline(text):
+    out, last = [], 0
+    for m in INLINE.finditer(text):
+        out.append(escape(text[last:m.start()]))
+        if m[1] is not None:
+            out.append("<code>" + escape(m[1]) + "</code>")
+        elif m[3] is not None:
+            label = escape(m[3])
+            out.append(label if m[2] else f'<a href="{escape(m[4])}">{label}</a>')
+        elif m[9]:
+            out.append(f'<a href="{escape(m[9])}">{escape(m[9])}</a>')
+        else:
+            tag = "strong" if m[5] or m[6] else "del" if m[7] else "em"
+            out.append(f"<{tag}>{escape(m[5] or m[6] or m[7] or m[8])}</{tag}>")
+        last = m.end()
+    return "".join(out) + escape(text[last:])
+
+
+def cells(line):
+    return [part.strip().replace(r"\|", "|") for part in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+
+
+def fallback(lines):
+    """Block parser for report GFM when Pandoc is unavailable. Output goes through the same allowlist."""
+    out, i = [], 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        if not line.strip():
+            continue
+        if fence := report_lint.FENCE.match(line):
+            marker = fence[1]
+            stop = re.compile(r" {0,3}" + marker[0] + "{" + str(len(marker)) + r",}\s*")
+            j = i
+            while i < len(lines) and not stop.fullmatch(lines[i]):
+                i += 1
+            code = escape("\n".join(lines[j:i]))
+            out.append(f'<pre class="{escape(line[fence.end():].strip())}"><code>{code}</code></pre>')
+            i += 1
+        elif head := HEADING.match(line):
+            level = len(head[1])
+            out.append(f"<h{level}>{inline(head[2])}</h{level}>")
+        elif line.lstrip().startswith(">"):
+            group = [line]
+            while i < len(lines) and lines[i].lstrip().startswith(">"):
+                group.append(lines[i])
+                i += 1
+            quote = [re.sub(r"^ *> ?", "", x) for x in group]
+            out.append("<blockquote>" + fallback(quote) + "</blockquote>")
+        elif "|" in line and i < len(lines) and len(cells(line)) == len(cells(lines[i])) and all(
+                re.fullmatch(r":?-+:?", v) for v in cells(lines[i])):
+            names = cells(line)
+            out.append("<table><thead><tr>" + "".join(f"<th>{inline(v)}</th>" for v in names)
+                       + "</tr></thead><tbody>")
+            i += 1
+            while i < len(lines) and "|" in lines[i]:
+                row = (cells(lines[i]) + [""] * len(names))[:len(names)]
+                out.append("<tr>" + "".join(f"<td>{inline(v)}</td>" for v in row) + "</tr>")
+                i += 1
+            out.append("</tbody></table>")
+        elif item := LIST.match(line):
+            tag = "ol" if item[2][0].isdigit() else "ul"
+            start = f' start="{int(item[2][:-1])}"' if tag == "ol" else ""
+            out.append(f"<{tag}{start}>")
+            while True:
+                content = [item[3]]
+                indent = len(item[1])
+                while i < len(lines) and len(lines[i]) - len(lines[i].lstrip()) > indent:
+                    content.append(lines[i][min(item.start(3), len(lines[i]) - len(lines[i].lstrip())):])
+                    i += 1
+                body = inline(content[0]) if len(content) == 1 else fallback(content)
+                out.append(f"<li>{body}</li>")
+                item = LIST.match(lines[i]) if i < len(lines) else None
+                if not item or len(item[1]) != indent or item[2][0].isdigit() != (tag == "ol"):
+                    break
+                i += 1
+            out.append(f"</{tag}>")
+        elif re.fullmatch(r" *(?:-{3,}|\*{3,}|_{3,}) *", line):
+            out.append("<hr>")
+        else:
+            parts = [line]
+            while i < len(lines) and lines[i].strip() and not (
+                    HEADING.match(lines[i]) or LIST.match(lines[i]) or report_lint.FENCE.match(lines[i])
+                    or lines[i].lstrip().startswith(">") or "|" in lines[i]):
+                parts.append(lines[i])
+                i += 1
+            out.append("<p>" + inline("\n".join(parts)).replace("  \n", "<br>") + "</p>")
+    return "\n".join(out)
+
+
+def safe_url(url):
+    if re.search(r"[\s\\\x00-\x1f]", url):
+        return False
+    try:
+        parts = urlsplit(url)
+        return (url.startswith("#") and len(url) > 1 or
+                parts.scheme == "https" and bool(parts.hostname) and parts.username is None)
+    except ValueError:
+        return False
+
+
+def prepare_markdown(text, docs=False):
+    """Keep code literal. Convert alerts, drop raw tags and prevent remote image imports."""
+    lines, fence = [], None
+    for line in text.splitlines():
+        if fence:
+            if re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
+                fence = None
+        elif opening := report_lint.FENCE.match(line):
+            fence = opening[1]
+            info = line[opening.end():].strip()
+            # Pandoc keeps only the first word of an info string.
+            if not docs and report_lint.prompt_info(info):
+                tag = report_lint.PROMPT.search(info)
+                line = fence + ("".join(tag[0].split()) if tag else "prompt")
+        else:
+            alert = re.match(r"^ {0,3}> *\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$", line)
+            if alert:
+                line = ("" if docs else "> ") + "**" + ALERTS[alert[1]] + "** " + alert[2]
+            if docs:
+                line = re.sub(r"^ {0,3}> ?", "", line)
+                line = re.sub(r"<!--.*?-->|</?[a-zA-Z][\w-]*(?:\s[^>]*)?/?>", "", line)
+                line = re.sub(r"!\[([^\]]*)\](?:\([^)]+\)|\[[^\]]*\])?", r"\1", line)
+                line = INLINE.sub(lambda m: m[3] if m[3] is not None and (
+                    m[4].startswith("#") or not safe_url(m[4])) else m[0], line)
+        lines.append(line)
+    if fence:
+        raise ValueError("unclosed-fence: コード欄を閉じてください")
+    return "\n".join(lines) + "\n"
+
+
+HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
+TAGS = HEADINGS | set("p strong em del s sub sup ul ol li blockquote pre code a table thead tbody tr th td caption".split())
+
+
+class Report(HTMLParser):
+    """Whitelist generated elements, then derive print, copy and read-back data from the same blocks."""
+
+    def __init__(self, source):
+        super().__init__()
+        self.stack = [("", {}, [], [])]
+        self.ids, self.links, self.keys = set(), [], []
+        self.title = self.label = ""
+        self.aliases = {}
+        self.prompts, self.structure = [], []
+        self.columns = 0
+        md = prepare_markdown(source)
+        pandoc = shutil.which("pandoc")
+        if pandoc:
+            result = subprocess.run([pandoc, "--from=gfm-raw_html", "--to=html5", "--wrap=none",
+                                     "--no-highlight"], input=md, encoding="utf-8", capture_output=True,
+                                    check=True, timeout=60)
+            fragment = result.stdout
+        else:
+            fragment = fallback(md.splitlines())
+        self.feed(fragment)
+        self.close()
+        if len(self.stack) != 1:
+            raise ValueError("HTMLの構造を確認してください")
+
+        def resolve(link):
+            if link.startswith("#"):
+                target = unquote(link[1:])
+                return "#" + self.aliases.get(target, target)
+            return link
+
+        self.links = [resolve(url) for url in self.links]
+        self.body = re.sub(r'<a href="(#[^"]+)"', lambda m: '<a href="' + escape(resolve(unescape(m[1]))) + '"',
+                           "".join(self.stack[0][2]))
+        self.text = "".join(self.stack[0][3])
+        self.missing = [url for url in self.links if url.startswith("#") and unquote(url[1:]) not in self.ids]
+
+    def add(self, markup, text):
+        self.stack[-1][2].append(markup)
+        self.stack[-1][3].append(text)
+
+    def handle_data(self, data):
+        markup = escape(data, quote=False)
+        if self.stack[-1][0] == "td":
+            markup = re.sub(r"\d+(?:\.\d+)?(?:[～–〜-]\d+(?:\.\d+)?)?(?:[μµm]?g|mL|%)"
+                            r"(?:/(?:kg|\d*秒|分|時|h|mL))*", r'<span class="quantity">\g<0></span>', markup)
+        self.add(markup, data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"ul", "ol", "table", "blockquote", "hr", "li"}:
+            self.label = ""
+        if tag in TAGS:
+            self.stack.append((tag, dict(attrs), [], []))
+            if tag == "table":
+                self.columns = 0
+            elif tag == "th":
+                self.columns += 1
+        elif tag in ("hr", "br"):
+            self.add(f"<{tag}>", "\n")
+        elif tag == "img":
+            self.handle_data(dict(attrs).get("alt") or "")
+
+    def heading(self, tag, attrs, inner, text):
+        title = unicodedata.normalize("NFKC", text).strip()
+        self.label = title if report_lint.PROMPT.search(title) else ""
+        if tag == "h1" and not self.title:
+            self.title = text
+        bare = re.sub(r"^(?:第?\d+(?:\.\d+)*[.、節)]?\s*)", "", title)
+        slug = re.sub(r"[^\w\s-]", "", title).lower().replace(" ", "-")
+        ident = re.sub(r"[^\w\s・-]", "", title).lower().replace(" ", "-") or "section"
+        unique = ident
+        i = 0
+        while unique in self.ids:
+            i += 1
+            unique = f"{ident}-{i}"
+        self.ids.add(unique)
+        aliases = []
+        for name in (attrs.get("id"), bare, slug, title, bare.replace(" ", "-"), re.sub(r"[^\w\s-]", "", bare).lower().replace(" ", "-")):
+            if name and name not in self.ids:
+                self.ids.add(name)
+                self.aliases[name] = unique
+                aliases.append(f'<span id="{escape(name)}"></span>')
+        return f'<{tag} id="{escape(unique)}">{"".join(aliases)}{inner}</{tag}>'
+
+    def code_block(self, attrs, text):
+        info = attrs.get("class", "")
+        if not (self.label or report_lint.prompt_info(info)):
+            return "<pre><code>" + escape(text, quote=False) + "</code></pre>"
+        label, text = research_bridge.prepare_prompt(self.label or info, text)
+        code = "<pre><code>" + escape(text, quote=False) + "</code></pre>"
+        self.prompts.append(text)
+        self.label = ""
+        match = re.search(r"OpenEvidence|UpToDate(?:\s*Expert\s*AI)?", label, re.I)
+        service = match[0] if match else ""
+        if service.lower().endswith("ai"):
+            service = "UpToDate Expert AI"
+        button = escape(service) + "用をコピー" if service else "プロンプトをコピー"
+        return (f'<div class="prompt"><button type="button">{button}</button>'
+                f'<output aria-live="polite"></output>{code}</div>')
+
+    def handle_endtag(self, tag):
+        if tag not in TAGS or self.stack[-1][0] != tag:
+            return
+        _, attrs, parts, strings = self.stack.pop()
+        inner, text = "".join(parts), "".join(strings)
+        value = text.strip()
+        if tag in HEADINGS or tag in ("th", "td"):
+            self.structure.append((tag, compact(re.sub(r"\\([^\w\s])", r"\1", value))))
+        if tag == "li":
+            # Nested items have their own checks. PDF extractors may insert bullets between them.
+            value = "".join(s for part, s in zip(parts, strings) if not part.startswith(("<ul>", "<ol"))).strip()
+        if value and (tag in HEADINGS or tag in ("th", "td", "p", "li")):
+            self.keys.append(value)
+        markup = f"<{tag}>{inner}</{tag}>"
+        if tag in HEADINGS:
+            markup = self.heading(tag, attrs, inner, value)
+        elif tag == "p":
+            self.label = value if report_lint.PROMPT.search(value) else ""
+        elif tag == "pre":
+            if value and not (self.label or report_lint.prompt_info(attrs.get("class", ""))):
+                self.keys.append(value)
+            markup = self.code_block(attrs, text)
+        elif tag == "a":
+            url = attrs.get("href") or ""
+            if safe_url(url):
+                self.links.append(url)
+                markup = f'<a href="{escape(url)}" rel="noreferrer">{inner}</a>'
+            else:
+                markup = inner
+        elif tag == "ol" and (attrs.get("start") or "").isdigit():
+            markup = f'<ol start="{int(attrs["start"])}">{inner}</ol>'
+        elif tag == "table":
+            wide = " wide-table-section" if self.columns >= 5 else ""
+            markup = f'<div class="table-wrap{wide}">{markup}</div>'
+        if tag in ("blockquote", "ul", "ol", "table"):
+            self.label = ""
+        self.add(markup, text)
+
+    def html(self, title):
+        return f"""<!doctype html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light only">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>{escape(title)}</title><style>{CSS}</style></head>
+<body><main>{self.body}</main><script>{SCRIPT}</script></body></html>
+"""
+
+
+def compact(text):
+    return re.sub(r"[\s\u200b-\u200d\u2060\ufeff]", "", unicodedata.normalize("NFKC", text))
+
+
+def compare_output(report, pdf, *, require_landscape=True):
+    if not pdf.is_file() or not pdf.stat().st_size or not pdf.read_bytes().startswith(b"%PDF-"):
+        raise ValueError("PDFが生成されませんでした")
+    if require_landscape and "wide-table-section" in report.body:
+        if not (info := shutil.which("pdfinfo")):
+            raise ValueError("広い表の向きを確認するにはpdfinfoが必要です")
+        result = subprocess.run([info, "-f", "1", "-l", "99999", str(pdf)], timeout=30,
+                                capture_output=True, encoding="utf-8", check=True)
+        pages = re.findall(r"Page\s+\d+ size:\s+([\d.]+) x ([\d.]+)", result.stdout)
+        if not any(float(w) > float(h) for w, h in pages):
+            raise ValueError("広い表が横向きになっていません。ブラウザーまたはWeasyPrintを確認してください")
+    extractor = shutil.which("pdftotext")
+    if not extractor:
+        if not require_landscape:
+            raise ValueError("LibreOfficeの出力を照合するにはpdftotextが必要です")
+        return "size-only"
+    result = subprocess.run([extractor, "-raw", str(pdf), "-"], capture_output=True,
+                            encoding="utf-8", check=True, timeout=45)
+    text = compact(result.stdout)
+    missing = [key for key in report.keys + report.prompts if compact(key) not in text]
+    if not text or missing:
+        raise ValueError(f"PDFの本文・見出し・表・質問に欠落があります（{len(missing)}か所）")
+    pos = 0
+    for _, value in report.structure:
+        if not value:
+            continue
+        pos = text.find(value, pos)
+        if pos < 0:
+            raise ValueError("PDFの見出し・表の順序またはセル値が原稿と一致しません")
+        pos += len(value)
+    return "pdftotext"
+
+
+def browser():
+    candidates = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "msedge",
+                  "chrome", "microsoft-edge", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/opt/google/chrome/chrome"]
+    for key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        if root := os.environ.get(key):
+            candidates.extend(str(Path(root) / path) for path in (
+                "Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"))
+    for name in candidates:
+        if path := shutil.which(name):
+            return path
+    for root in (Path("/ms-playwright"), Path.home() / ".cache/ms-playwright", Path("/opt/pw-browsers")):
+        for pattern in ("chromium*/chrome-linux*/chrome", "chromium*/chrome-linux*/headless_shell",
+                        "chromium*/chrome-headless-shell-linux*/chrome-headless-shell"):
+            for path in sorted(root.glob(pattern), reverse=True):
+                if path.is_file() and os.access(path, os.X_OK):
+                    return str(path)
+    return None
+
+
+def run_print_command(command, pdf):
+    pdf.unlink(missing_ok=True)
+    try:
+        subprocess.run(command, check=True, capture_output=True, timeout=90)
+    except subprocess.CalledProcessError as exc:
+        error = exc.stderr or b""
+        if command[1] == "--presentational-hints" and (exc.returncode == 2 or b"--presentational-hints" in error):
+            pdf.unlink(missing_ok=True)
+            subprocess.run([command[0], *command[2:]], check=True, capture_output=True, timeout=90)
+            return
+        # Chrome can time out during shutdown after printing. Require full verification below.
+        if (command[1] == "--headless=new" and exc.returncode == 2 and b"bytes written to file" in error
+                and b"Teardown watchdog expired" in error and shutil.which("pdftotext")):
+            return
+        raise
+
+
+def print_pdf(report, html, tmp):
+    page, pdf = tmp / "print.html", tmp / "print.pdf"
+    # LibreOffice's HTML importer ignores the print rule that hides copy buttons.
+    page.write_text(re.sub(r'<button type="button">[^<]*</button>', "", html), encoding="utf-8")
+    chrome = browser()
+    weasy = shutil.which("weasyprint")
+    has_landscape_engine = bool(chrome or weasy)
+    commands = []
+    if chrome:
+        base_flags = ["--headless=new", "--disable-gpu", "--no-pdf-header-footer", "--no-first-run",
+                      "--disable-background-networking", "--disable-extensions", "--disable-sync"]
+        commands.append([chrome, *base_flags, f"--user-data-dir={tmp / 'browser'}",
+                         f"--print-to-pdf={pdf}", page.as_uri()])
+        # Outer OS sandboxes (e.g. macOS Seatbelt / exebox) block nested Chromium sandbox creation.
+        commands.append([chrome, *base_flags, "--no-sandbox", "--disable-crash-reporter",
+                         f"--user-data-dir={tmp / 'browser-outer-sandbox'}", f"--print-to-pdf={pdf}", page.as_uri()])
+    if weasy:
+        commands.append([weasy, "--presentational-hints", str(page), str(pdf)])
+    office = shutil.which("soffice") or shutil.which("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+    if office:
+        commands.append([office, "--headless", "-env:UserInstallation=" + (tmp / "office").as_uri(),
+                         "--convert-to", "pdf", "--outdir", str(tmp), str(page)])
+    for command in commands:
+        try:
+            if command[0] == office and sys.platform == "darwin":
+                # Headless LibreOffice can preserve Japanese text but draw empty boxes in a fresh profile.
+                fonts = tmp / "office/user/fonts"
+                for weight in (3, 6):
+                    source = Path("/System/Library/Fonts") / f"ヒラギノ角ゴシック W{weight}.ttc"
+                    if source.is_file() and not (fonts / source.name).exists():
+                        fonts.mkdir(parents=True, exist_ok=True)
+                        (fonts / source.name).symlink_to(source)
+            run_print_command(command, pdf)
+            check = compare_output(report, pdf, require_landscape=has_landscape_engine)
+            if not has_landscape_engine and "wide-table-section" in report.body:
+                check += "-portrait-fallback"
+            return pdf.read_bytes(), check
+        except (OSError, subprocess.SubprocessError, ValueError):
+            if command == commands[-1]:
+                raise
+    raise ValueError("PDFの作成にはChrome、Edge、Chromium、WeasyPrint、LibreOfficeのいずれかが必要です")
+
+
+FOLDER = "application/vnd.google-apps.folder"
+DOCUMENT = "application/vnd.google-apps.document"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def google_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", value):
+        raise ValueError("Googleの対象IDを確認できません")
+    return value
+
+
+RATE_LIMIT = re.compile(r"rateLimitExceeded|userRateLimitExceeded|RATE_LIMIT_EXCEEDED|Quota exceeded|429", re.I)
+AUTH_ERROR = re.compile(r"no credentials|not logged in|needs authentication|unauth|401", re.I)
+BLOCKED = re.compile(r"violates the current security policy|no credentials found|needs authentication|not logged in", re.I)
+
+
+def error_output(exc):
+    return (exc.stderr or "") + "\n" + (exc.stdout or "")
+
+
+def readonly_command(binary, *args, output=None):
+    delays = iter(os.environ.get("PRO_RESEARCH_RETRY_DELAYS", "2,5,12").split(","))
+    command = [binary, "readonly", *args, *(["--output", str(output)] if output else ["--json"])]
+    while True:
+        if output:
+            output.unlink(missing_ok=True)
+        try:
+            result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=120, check=True)
+            return result.stdout if output else json.loads(result.stdout)
+        except subprocess.CalledProcessError as exc:
+            delay = next(delays, "")
+            if not delay or not RATE_LIMIT.search(error_output(exc)):
+                raise
+            time.sleep(float(delay))
+
+
+def email(record):
+    if isinstance(record, str):
+        return record.strip().casefold()
+    if isinstance(record, dict):
+        return email(record.get("emailAddress") or record.get("email") or record.get("account"))
+    return ""
+
+
+def state_paths(filename):
+    for root in portable_config_dirs():
+        yield root / filename
+        yield root / "state" / filename
+
+
+def google_binary(name):
+    return os.environ.get(name.upper() + "_BIN") or shutil.which(name) or name
+
+
+def expected_account(args):
+    for value in (args.account, os.environ.get("PRO_RESEARCH_GOOGLE_ACCOUNT"), os.environ.get("AGY_ACCOUNT")):
+        if account := email(value):
+            return account
+    for filename, key in (("config.json", "googleAccount"), ("google-auth.json", "account")):
+        for path in state_paths(filename):
+            if path.is_file() and (account := email(research_bridge.read_json(path).get(key))):
+                return account
+    return ""
+
+
+def folder_config():
+    explicit = os.environ.get("PRO_RESEARCH_MODELS_FILE")
+    paths = candidate_model_paths(explicit) + list(state_paths("models.json"))
+    config = {}
+    for path in dict.fromkeys(paths):
+        if not path.is_file() or path.is_symlink():
+            continue
+        research = research_bridge.read_json(path).get("research", {})
+        for key in ("reportDriveFolderId", "reportDriveFolderName"):
+            if value := (research.get(key) or "").strip():
+                config.setdefault(key, value)
+        if config:
+            break
+    return config
+
+
+def comparable_doc_text(text):
+    text = re.sub(r"[\ufeff\u200b-\u200d\u2060]", "", unicodedata.normalize("NFKC", text))
+    lines = []
+    for line in text.splitlines():
+        if re.match(r"^\s*(?:`{3,}|~{3,})", line):
+            continue
+        if re.fullmatch(r"\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*", line):
+            continue
+        line = re.sub(r"\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))*\)", r"\1", line)
+        line = re.sub(r"^\s*(?:#{1,6}|[+*-]|\d+\\?[.)])\s+", "", line)
+        lines.append(line)
+    return re.sub(r"[\s*_\\`|~>#•●○◦▪■-]", "", "".join(lines))
+
+
+def verify_export(prepared, expected, exported):
+    actual = Report(re.sub(r"[\ufeff\u200b-\u200d\u2060]", "", exported))
+    text = comparable_doc_text(exported)
+
+    def links(urls):
+        return {unquote(url.replace("\\", "")).rstrip("/") for url in urls if url.startswith("https://")}
+
+    found = links(actual.links) | links(re.findall(r"https://[^\s)>]+", exported))
+    has_tables = any(tag in ("td", "th") for tag, _ in actual.structure)
+    if (not text or comparable_doc_text(prepared) != text or not links(expected.links) <= found
+            or any(comparable_doc_text(value) not in text for _, value in expected.structure if value)
+            or (has_tables and actual.structure != expected.structure)):
+        raise ValueError("Googleドキュメントの本文・出典が一致しません。再作成せず既存文書を確認してください")
+
+
+class Docs:
+    def __init__(self, args, account):
+        self.docs, self.drive, self.account = args.gdocs_bin, args.gdrive_bin, account
+        selected = args.folder_id or os.environ.get("PRO_RESEARCH_GDOC_FOLDER_ID")
+        config = {} if selected else folder_config()
+        selected = selected or config.get("reportDriveFolderId")
+        name = None
+        if not selected:
+            name = args.folder_name or config.get("reportDriveFolderName") or "調査レポート"
+            matches = readonly_command(self.drive, "search", "--name-exact", name, "--parent-id", "root")
+            if isinstance(matches, dict):
+                if matches.get("nextPageToken"):
+                    raise ValueError("同名フォルダの候補が複数あります。--folder-idを指定してください")
+                matches = matches.get("files", matches.get("items", matches.get("results", [])))
+            folders = [item for item in matches if item.get("name") == name and item.get("mimeType") == FOLDER]
+            if not folders:
+                raise ValueError(f"保存先が一つに定まりません。マイドライブ直下に本人専用の「{name}」フォルダを作成するか、--folder-idを指定してください")
+            if len(folders) != 1:
+                raise ValueError("保存先が一つに定まりません。本人専用の--folder-idを指定してください")
+            selected = folders[0].get("id")
+        self.folder = google_id(selected)
+        folder = self.info(self.folder, FOLDER)
+        if name and folder.get("name") != name:
+            raise ValueError("検索後に保存先の名前が変わりました")
+
+    def info(self, item_id, mime):
+        data = readonly_command(self.drive, "info", google_id(item_id))
+        item = data.get("file", data)
+        owners = item.get("owners") or []
+        if (item.get("id") != item_id or item.get("mimeType") != mime or item.get("trashed")
+                or item.get("shared") or item.get("driveId") or item.get("ownedByMe") is False
+                or not isinstance(owners, list) or len(owners) != 1 or owners[0].get("me") is False):
+            raise ValueError("対象の形式・所有者・非共有・ゴミ箱外を確認できません")
+        owner = email(owners[0])
+        if "@" not in owner or (self.account and owner != self.account):
+            raise ValueError("保存先の所有者と本人のアカウントが一致しません")
+        self.account = owner
+        if mime == DOCUMENT and item.get("parents") != [self.folder]:
+            raise ValueError("文書の保存先が一致しません")
+        data = readonly_command(self.drive, "permissions", item_id)
+        permissions = data.get("permissions") if isinstance(data, dict) else data
+        if (not isinstance(permissions, list) or len(permissions) != 1 or permissions[0].get("role") != "owner"
+                or permissions[0].get("type") != "user" or permissions[0].get("deleted")
+                or email(permissions[0]) != self.account or (isinstance(data, dict) and data.get("nextPageToken"))):
+            raise ValueError("閲覧権限が本人だけと確認できません")
+        return item
+
+    def export(self, doc_id, tmp):
+        target = tmp / "readback.md"
+        raw = readonly_command(self.docs, "export", doc_id, "--format", "md", output=target)
+        if target.is_file():
+            return target.read_text(encoding="utf-8-sig")
+        if raw.strip().startswith("{"):
+            data = json.loads(raw)
+            return data.get("markdown") or data.get("text") or ""
+        return raw
+
+    def import_markdown(self, args):
+        result = subprocess.run([self.docs, "mutate", "import-md", *args, "--json"],
+                                capture_output=True, encoding="utf-8", timeout=120, check=True)
+        try:
+            data = json.loads(result.stdout)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            doc_id = (data.get("documentId") or data.get("document_id") or data.get("id")
+                      or (data.get("document") or {}).get("documentId"))
+            if doc_id:
+                return google_id(doc_id)
+        link = re.search(r"docs\.google\.com/document/d/([A-Za-z0-9_-]{10,120})(?![\w-])", result.stdout)
+        if not link:
+            raise ValueError("作成結果から文書IDを取得できません。--verify-doc-idで照合してください")
+        return link[1]
+
+    def deliver(self, delivery, tmp, prepared, verify_id):
+        expected = Report(prepared)
+        manifest = delivery.manifest
+        receipts = manifest.setdefault("documents", [])
+        key = dict(source_sha256=delivery.sha, folder_id=self.folder, account=self.account)
+        previous = next((r for r in receipts if all(r.get(k) == v for k, v in key.items())), None)
+        pending = manifest.get("pending_gdoc")
+        if pending and (pending["folder_id"] != self.folder or pending["source_sha256"] != delivery.sha
+                        or pending.get("account", self.account) != self.account):
+            raise ValueError("前回の作成結果が未確認です。元の原稿・保存先・アカウントで照合してください")
+        if verify_id is not None:
+            doc_id = google_id(verify_id)
+            if pending and pending.get("document_id", doc_id) != doc_id:
+                raise ValueError("保留中の文書IDと一致しません")
+        elif pending:
+            if not pending.get("document_id"):
+                raise ValueError("前回の作成結果が未確認です。--verify-doc-idで照合してください")
+            doc_id = pending["document_id"]
+        elif previous:
+            doc_id = previous["document_id"]
+        else:
+            document = tmp / "report.gdoc.md"
+            _core.atomic_write_text(document, prepared)
+            args = [str(document), "--title", delivery.title, "--auto-fit-tables",
+                    "--render-diagrams=false", "--render-math=false", "--folder", self.folder]
+            # Only a definite pre-network rejection permits another import.
+            pending = manifest["pending_gdoc"] = dict(key)
+            delivery.save()
+            try:
+                doc_id = self.import_markdown(args)
+            except subprocess.CalledProcessError as exc:
+                message = error_output(exc)
+                if not BLOCKED.search(message):
+                    raise
+                manifest.pop("pending_gdoc", None)
+                delivery.save()
+                if "violates the current security policy" in message.lower():
+                    grant = re.search(r"gdocs\.[A-Za-z_]+\([^)\n]*\)", message)
+                    hint = f"（{grant[0]}）" if grant else ""
+                    raise ValueError(f"セキュリティポリシーで取込前に停止しました{hint}。Antigravityでgdocsの書き込みを許可してから再実行してください") from exc
+                raise ValueError("取込前に停止しました。" + delivery.google_fallback(prepared, verify_id)) from exc
+            pending["document_id"] = doc_id
+            delivery.save()
+        meta = self.info(doc_id, DOCUMENT)
+        exported = self.export(doc_id, tmp)
+        verify_export(prepared, expected, exported)
+        receipt = dict(key, document_id=doc_id, url=f"https://docs.google.com/document/d/{doc_id}/edit",
+                       version=meta.get("version"), export_sha256=digest(exported.encode()))
+        if previous:
+            receipts.remove(previous)
+        receipts.append(receipt)
+        manifest.pop("pending_gdoc", None)
+        manifest["gdoc"] = receipt
+        delivery.record("gdoc", receipt)
+
+
+def reference_date(text):
+    found = re.search(r"""(?:調査基準日|基準日|reference_date)[\s*：:'"]*(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})""", text)
+    if found:
+        return "-".join(part.zfill(2) for part in found.groups())
+    return None
+
+
+class Delivery:
+    def __init__(self, path, title):
+        self.path, self.work = path, path.parent
+        self.raw = path.read_bytes()
+        self.source = self.raw.decode("utf-8-sig")
+        if not self.source.strip():
+            raise ValueError("原稿が空です")
+        self.sha = digest(self.raw)
+        self.view = Report(self.source)
+        if self.view.missing:
+            raise ValueError("節リンクの移動先を確認できません")
+        self.title = title or self.view.title or path.stem
+        self.html = self.view.html(self.title)
+        self.file = self.work / "delivery-manifest.json"
+        self.manifest = research_bridge.read_json(self.file) if self.file.exists() else {}
+        if self.manifest.get("source_sha256") != self.sha:
+            self.manifest.pop("gdoc", None)
+            self.manifest["outputs"] = {}
+        self.manifest.setdefault("outputs", {})
+        self.manifest.update(source_sha256=self.sha, reference_date=reference_date(self.source),
+                             rendered_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        self.results = {}
+
+    def save(self):
+        _core.atomic_write_json(self.file, self.manifest)
+
+    def record(self, kind, entry):
+        self.results[kind] = entry
+        self.manifest["outputs"][kind] = entry
+        self.save()
+
+    def local(self, kind, data, out=None, *, tmp=None, **extra):
+        target = out or (self.path if kind == "md" else self.work / ("report." + kind))
+        target = target.expanduser().absolute()
+        target = target.parent.resolve() / target.name
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if target.resolve() == self.file or (target.resolve() == self.path and kind != "md"):
+            raise ValueError("出力先に原稿や変換記録を指定できません")
+        if kind == "pdf":
+            previous = self.manifest["outputs"].get("pdf", {})
+            retry_landscape = (previous.get("verification", "").endswith("-portrait-fallback")
+                               and bool(browser() or shutil.which("weasyprint")))
+            if (not retry_landscape and previous.get("source_sha256") == self.sha and Path(previous.get("path", "")) == target
+                    and not target.is_symlink() and target.is_file() and digest(target.read_bytes()) == previous.get("sha256")):
+                self.record(kind, previous)
+                return
+            if data is None:
+                data, extra["verification"] = print_pdf(self.view, self.html, tmp)
+        # Publish exclusively. A changed or untracked destination is never replaced, even on a retry.
+        for serial in range(1, 10000):
+            dest = target if serial == 1 else target.with_name(f"{target.stem}-{serial}{target.suffix}")
+            if dest.is_symlink():
+                raise ValueError("リンク先には保存しません")
+            if dest.exists():
+                if dest.is_file() and dest.read_bytes() == data:
+                    break
+                continue
+            with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+                staged = Path(folder) / "output"
+                _core.atomic_write_bytes(staged, data)
+                try:
+                    os.link(staged, dest)
+                except FileExistsError:
+                    continue
+            break
+        else:
+            raise ValueError("利用可能な別名がありません")
+        self.record(kind, dict(path=str(dest), sha256=digest(data), source_sha256=self.sha, **extra))
+
+    def google_fallback(self, prepared, verify_id, *, claude_runtime=False):
+        self.local("gdoc.md", prepared.encode())
+        if "html" not in self.results:
+            self.local("html", self.html.encode())
+        markdown = Path(self.results["gdoc.md"]["path"]).name
+        html = Path(self.results["html"]["path"]).name
+        reason = ("Claude環境ではGoogleドキュメントを直接作成せず、" if claude_runtime else
+                  "Googleの認証と保存先を確認できません。")
+        message = f"{reason}取込用の{markdown}と{html}を保存しました。"
+        if (self.manifest.get("pending_gdoc") or verify_id is not None or
+                any(item["source_sha256"] == self.sha for item in self.manifest.get("documents", []))):
+            return message + "再作成せず、元の文書を照合してください。"
+        return message + ('Googleドキュメントは未作成です。原稿をAntigravityに渡し、'
+                          'render_report.py "<work_dir>/report.md" --format gdoc を1回実行すると、'
+                          '再調査せず本人専用の「調査レポート」に作成できます。')
+
+    def google(self, args, tmp):
+        prepared = prepare_markdown(self.source, docs=True)
+        if is_claude_runtime():
+            raise ValueError(self.google_fallback(prepared, args.verify_doc_id, claude_runtime=True))
+        self.manifest.pop("gdoc", None)
+        self.manifest["outputs"].pop("gdoc", None)
+        self.save()
+        account = expected_account(args)
+        try:
+            result = subprocess.run([args.gdocs_bin, "auth", "status", "--json"], capture_output=True,
+                                    encoding="utf-8", timeout=120, check=True)
+            auth = json.loads(result.stdout)
+        except OSError as exc:
+            raise ValueError(self.google_fallback(prepared, args.verify_doc_id)) from exc
+        except (ValueError, subprocess.SubprocessError):
+            auth = {}
+        authenticated = isinstance(auth, dict) and auth.get("authenticated") is True
+        # Antigravity's exebox proxy can authorize Drive even when the CLI reports no login.
+        if not authenticated and detect_runtime() != "agy":
+            raise ValueError(self.google_fallback(prepared, args.verify_doc_id))
+        if authenticated and "@" in (hint := email(auth)):
+            if account and hint != account:
+                raise ValueError("認証中のアカウントと本人のアカウントが一致しません")
+            account = hint
+        docs = None
+        try:
+            docs = Docs(args, account)
+            docs.deliver(self, tmp, prepared, args.verify_doc_id)
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError, TypeError) as exc:
+            message = error_output(exc) if isinstance(exc, subprocess.CalledProcessError) else ""
+            if docs is not None and not (isinstance(exc, subprocess.CalledProcessError)
+                                         and exc.cmd[1] == "readonly" and AUTH_ERROR.search(message)):
+                raise
+            if RATE_LIMIT.search(message):
+                raise ValueError("Googleドライブの読み取り回数が上限に達しました。時間をおいて再実行してください") from exc
+            if authenticated and not AUTH_ERROR.search(message):
+                raise
+            reason = str(exc) if type(exc) is ValueError else ""
+            raise ValueError(reason + self.google_fallback(prepared, args.verify_doc_id)) from exc
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("--format", action="append", default=[])
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--title")
+    parser.add_argument("--folder-id")
+    parser.add_argument("--folder-name")
+    parser.add_argument("--account")
+    parser.add_argument("--verify-doc-id")
+    parser.add_argument("--gdocs-bin", default=google_binary("gdocs"))
+    parser.add_argument("--gdrive-bin", default=google_binary("gdrive"))
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    aliases = {"markdown": "md", "マークダウン": "md", "google-doc": "gdoc", "googledoc": "gdoc",
+               "googleドキュメント": "gdoc", "グーグルドキュメント": "gdoc"}
+    names = ("".join(part.lower().split()) for raw in args.format or ["html"]
+             for part in unicodedata.normalize("NFKC", raw).split(","))
+    formats = list(dict.fromkeys(aliases.get(name, name) for name in names))
+    if set(formats) - {"html", "pdf", "md", "gdoc"}:
+        parser.error("--format html|md|pdf|gdoc を指定してください")
+    if args.verify_doc_id is not None and "gdoc" not in formats:
+        parser.error("--verify-doc-idには--format gdocが必要です")
+    path = args.source.expanduser().resolve()
+    if path.is_dir():
+        path = path / "report.md"
+    delivery, error = None, ""
+    try:
+        if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".md":
+            raise ValueError("report.mdまたは原稿のあるフォルダを指定してください")
+        with _core.topic_lock(path.parent / ".delivery.lock", timeout=120):
+            delivery = Delivery(path, args.title)
+            with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+                tmp = Path(directory)
+                for kind in formats:
+                    out = args.out
+                    if out and (out.is_dir() or len(formats) > 1):
+                        out = out / ("report." + kind)
+                    if kind == "md":
+                        delivery.local(kind, delivery.raw, out)
+                    elif kind == "html":
+                        delivery.local(kind, delivery.html.encode(), out)
+                    elif kind == "pdf":
+                        delivery.local(kind, None, out, tmp=tmp)
+                if "gdoc" in formats:
+                    delivery.google(args, tmp)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError, AttributeError) as exc:
+        error = str(exc) if isinstance(exc, ValueError) else "変換に失敗しました。出力先と使用するコマンドの状態を確認してください"
+        if delivery and delivery.manifest.get("pending_gdoc"):
+            error += " Googleでの作成結果は未確認です。再作成せずDriveで照合してください"
+    outputs = delivery.results if delivery else {}
+    if args.json:
+        print(json.dumps(dict(ok=not error, outputs=outputs, error=error,
+                              missing_anchors=delivery.view.missing if delivery else []), ensure_ascii=False))
+    else:
+        for item in outputs.values():
+            print(item.get("url") or item["path"])
+        if error:
+            print(error, file=sys.stderr)
+    return int(bool(error))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(main())

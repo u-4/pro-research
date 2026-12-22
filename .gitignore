@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+dist/
+*.zip
+.secrets/
+/models.json
+/config.json
+/google-auth.json
+/state/
+/installation.json
