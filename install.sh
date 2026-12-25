@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 
+if sys.version_info < (3, 10):
+    sys.exit(f"Python 3.10以上が必要です。今のpython3は{sys.version.split()[0]}（{sys.executable}）です。")
 os.umask(0o077)
 os.environ["GIT_TERMINAL_PROMPT"] = "0"
 home = Path.home()
@@ -69,8 +71,9 @@ def identity(path):
 
 
 def owns_plist(state):
-    return (plist.is_file() and not plist.is_symlink() and state.get("plist") ==
-            [str(plist), identity(plist), hashlib.sha256(plist.read_bytes()).hexdigest()])
+    saved = state.get("plist") or [None]
+    return (plist.is_file() and not plist.is_symlink() and saved[0] == str(plist)
+            and saved[-1] == hashlib.sha256(plist.read_bytes()).hexdigest())
 
 
 def loaded():
@@ -110,11 +113,12 @@ def uninstall(root, state):
     if "cron" in state:
         print("crontabに登録した場合は次の行を外してください。\n" + state["cron"])
     for key, link in targets.items():
-        if (link.is_symlink() and link.readlink() == root / "skills/pro-research"
-                and state.get("links", {}).get(key) == identity(link)):
+        if key in state.get("links", {}) and link.is_symlink() and link.readlink() == root / "skills/pro-research":
             link.unlink()
     record.unlink()
     print("管理対象のリンクと自動更新設定を解除しました。")
+    if kept := [str(p) for p in (*targets.values(), plist) if p.exists() or p.is_symlink()]:
+        print("警告：導入時の内容と一致しないため残しました\n" + "\n".join(kept), file=sys.stderr)
 
 
 def install():
@@ -128,6 +132,8 @@ def install():
     action.add_argument("--update", action="store_true")
     action.add_argument("--uninstall", action="store_true")
     args = parser.parse_args(sys.argv[2:])
+    if args.update and (args.codex_plan or args.gemini_plan or args.claude_plan or args.with_claude or args.auto_update):
+        parser.error("--updateは単独で指定してください。プランや自動更新の設定は--updateを外して実行します")
     state = load(record)
     own = (script_dir / ".git").exists() and (script_dir / "skills/pro-research/SKILL.md").is_file()
     root = Path(override or state.get("root") or (script_dir if own else default)).expanduser().absolute()

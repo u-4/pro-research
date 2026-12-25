@@ -128,7 +128,7 @@ _SECRET_ENV_NAMES = (
 )
 _URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>)\]]+")
 _ASCII_DIGITS = re.compile(r"[0-9]+")
-_ARXIV_FIELD_PREFIX = re.compile(r"^(?:all|ti|au|abs|co|jr|cat|rn|id):")
+_ARXIV_FIELD_PREFIX = re.compile(r"(?:^|[\s(])(?:all|ti|au|abs|co|jr|cat|rn|id|submittedDate):")
 _ARXIV_ID_EXTRACT = re.compile(
     r"(?:arxiv\.org/(?:abs|pdf|html)/|10\.48550/arxiv\.|^arxiv:)([0-9]{4}\.[0-9]{4,5}|[a-z-]+(?:\.[a-z-]+)?/[0-9]{7})(?:v[0-9]+)?",
     re.I,
@@ -193,6 +193,8 @@ class SearchReport:
     per_db_hits: dict[str, list[dict[str, object]]]
     request_urls: dict[str, list[str]]
     limits: dict[str, object]
+    totals: dict[str, int]
+    notes: dict[str, list[str]]
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -205,6 +207,8 @@ class SearchReport:
             "provider_statuses": dict(self.provider_statuses),
             "provider_errors": list(self.provider_errors),
             "skipped_dbs": list(self.skipped_dbs),
+            "totals": dict(self.totals),
+            "notes": dict(self.notes),
             "request_urls": {k: list(v) for k, v in self.request_urls.items()},
             "candidates": list(self.candidates),
         }
@@ -501,6 +505,16 @@ class _ScholarTransport:
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
         self._last_call_at: dict[str, float] = {}
+        self.totals: dict[str, int] = {}
+        self.notes: dict[str, list[str]] = {}
+
+    def note_total(self, db_id: str, value: object) -> None:
+        """その DB での該当件数。取得した件数との差が、上限で打ち切った分になる。"""
+        if str(value).strip().isdecimal():
+            self.totals[db_id] = int(str(value))
+
+    def note(self, db_id: str, text: str) -> None:
+        self.notes.setdefault(db_id, []).append(text)
 
     def _rate_interval(self, db_id: str) -> float:
         if db_id == "openalex":
@@ -692,6 +706,63 @@ def _local_tag(tag: object) -> str:
     return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
 
 
+def _first_text(root: ET.Element, tag: str) -> str:
+    return next((el.text or "" for el in root.iter() if _local_tag(el.tag) == tag), "").strip()
+
+
+# PubMed の項目タグ（[tiab]、[mh:noexp] など）。ほかの DB では、ただの文字として探される
+_PUBMED_TAG = re.compile(r"\[[a-z0-9][a-z0-9 /:~-]*\](?=[\s)]|$)", re.I)
+# 期間、言語、種の条件（AND humans[mh] など）。タグだけ外すと「humans」という語を含む論文しか残らない
+_LIMIT = (r'(?:(?:"[^"]*"|[^\s()"]+)\s*\[(?:dp|pdat|edat|crdt|publication date|date - [a-z]+|la|language|filter|sb)\]'
+          r'|"?(?:humans?|animals?)"?\s*\[(?:mh|mesh)[^\]]*\])')
+_PUBMED_LIMIT = re.compile("|".join(head + rf"(?P<{name}>\()?{_LIMIT}(?:\s*(?::|AND|OR|NOT)\s*{_LIMIT})*(?({name})\))" + tail
+                                    for name, head, tail in (("last", r"\s(?:AND|NOT)\s+", ""), ("first", "^", r"\s+AND\s+"))), re.I)
+_WORDS = r'(?<![^\s(])(?!(?:AND|OR|NOT)\b)[^\s()"\[]+(?:\s+(?!(?:AND|OR|NOT)\b)[^\s()"\[]+)+'
+_MESH_TERM = re.compile(r'"([^",/]+)(?:, ([^",/]+))?(?:/[^"]*)?"(?=\s*\[(?:mh|mesh|majr))', re.I)
+
+
+def query_for(db_id: str, query: str) -> str:
+    """PubMed 用に書いた検索式を、その DB が解する形に直す。"""
+    if db_id == "pubmed" or fetch.normalize_doi(query) or (db_id == "arxiv" and _ARXIV_FIELD_PREFIX.search(query)):
+        return query
+    query = re.sub(r"\bAND NOT\b", "NOT", " ".join(query.split()))
+    # NOT case reports[pt] の NOT は、reports までかかる
+    query = re.sub(rf"(?<=\bNOT )({_WORDS})(?=\s*\[)|({_WORDS})(?=\s*\[sb\])", lambda m: f'"{m[0]}"', query)
+    # MeSH の "Pain, Postoperative" は、本文では postoperative pain と書く
+    query = _MESH_TERM.sub(lambda m: f'"{m[2]} {m[1]}"' if m[2] else f'"{m[1]}"', query)
+    while _PUBMED_LIMIT.search(query):  # 入れ子の条件は内側から外れる
+        query = _PUBMED_LIMIT.sub("", query)
+    query = _PUBMED_TAG.sub("", query)
+    if db_id == "arxiv":
+        return _arxiv_expression(query)
+    if db_id not in ("crossref", "jstage", "s2"):
+        return query
+    # この 3 つは演算子を解さない。NOT の後の語を渡すと、除きたい語を逆に探してしまう
+    query = re.sub(r'\bNOT\s+(?:"[^"]*"|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|\S+)', " ", query)
+    # S2 では、ハイフンの付いた語は何にも一致しない（公式 API の仕様）
+    ignored = r'\b(?:AND|OR)\b|[()"-]' if db_id == "s2" else r"\b(?:AND|OR)\b|[()]"
+    return " ".join(re.sub(ignored, " ", query).split())
+
+
+# arXiv の索引に無い語。AND でつなぐと、ほかの語が合っていても 0 件になる
+_ARXIV_STOP_WORDS = frozenset((
+    "a an and are as at be but by for if in into is it no not of on or such that the their then there these they "
+    "this to was will with").split())
+
+
+def _arxiv_expression(query: str) -> str:
+    """arXiv は並べただけの語を OR で探すので、AND でつなぐ。NOT は ANDNOT と書く。"""
+    out: list[str] = []
+    for token in re.findall(r'"[^"]+"|[()]|[^\s"(),;:?!]+', query):
+        if token in ("AND", "OR", "NOT", ")"):
+            out.append("ANDNOT" if token == "NOT" else token)
+        elif token.lower() not in _ARXIV_STOP_WORDS:
+            if out and out[-1] not in ("(", "AND", "OR", "ANDNOT"):
+                out.append("AND")
+            out.append(token)
+    return " ".join(out)
+
+
 def _search_openalex(
     transport: _ScholarTransport,
     endpoint: _AllowedEndpoint,
@@ -730,6 +801,7 @@ def _search_openalex(
     results = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(results, list):
         raise ValueError("OpenAlex 応答の results が配列ではない")
+    transport.note_total("openalex", (payload.get("meta") or {}).get("count"))
 
     out: list[dict[str, object]] = []
     for item in results[:limit]:
@@ -829,6 +901,7 @@ def _search_openalex(
             "issue": issue,
             "pages": pages,
             "host_org": host_org,
+            "notices": ["撤回"] if item.get("is_retracted") is True else [],
             "cited_by_count": cited_count,
             "abstract": abstract,
             "is_oa": is_oa,
@@ -837,6 +910,12 @@ def _search_openalex(
             "tdm_links": [],
         })
     return out
+
+
+_CROSSREF_NOTICES = {
+    "retraction": "撤回", "withdrawal": "撤回", "removal": "撤回", "partial_retraction": "一部撤回",
+    "expression_of_concern": "懸念表明", "correction": "訂正あり", "corrigendum": "訂正あり", "erratum": "訂正あり",
+}
 
 
 def _crossref_date(item: dict[str, object]) -> tuple[int | None, str | None]:
@@ -886,6 +965,7 @@ def _search_crossref(
     items = msg.get("items") if isinstance(msg, dict) else None
     if not isinstance(items, list):
         raise ValueError("Crossref 応答の message.items が配列ではない")
+    transport.note_total("crossref", msg.get("total-results"))
 
     out: list[dict[str, object]] = []
     for item in items[:limit]:
@@ -910,8 +990,6 @@ def _search_crossref(
                 authors.append({"family": fam, "given": giv})
 
         year, published = _crossref_date(item)
-        if year is not None and ((year_from is not None and year < year_from) or (year_to is not None and year > year_to)):
-            continue
 
         volume = sanitize_metadata_text(item.get("volume")) or None
         issue = sanitize_metadata_text(item.get("issue")) or None
@@ -964,6 +1042,8 @@ def _search_crossref(
             "issue": issue,
             "pages": pages,
             "host_org": sanitize_metadata_text(item.get("publisher")),
+            "notices": sorted({_CROSSREF_NOTICES[u["type"]] for u in item.get("updated-by") or []
+                               if u.get("type") in _CROSSREF_NOTICES}),
             "cited_by_count": cited_count,
             "abstract": abstract,
             "is_oa": is_oa,
@@ -975,7 +1055,7 @@ def _search_crossref(
 
 
 def _pubmed_pubdate(article_el: ET.Element) -> tuple[int | None, str | None]:
-    for path in ("ArticleDate", "Journal/JournalIssue/PubDate"):
+    for path in ("Journal/JournalIssue/PubDate", "ArticleDate"):
         node = article_el.find(path)
         if node is None:
             continue
@@ -998,6 +1078,16 @@ def _pubmed_pubdate(article_el: ET.Element) -> tuple[int | None, str | None]:
         date_str = f"{yr}-{mo}-{da}" if (mo and da) else (f"{yr}-{mo}" if mo else str(yr))
         return yr, _normalize_published_date(date_str, yr)
     return None, None
+
+
+def _pubmed_notices(medline: ET.Element) -> list[str]:
+    types = {el.text for el in medline.iterfind("Article/PublicationTypeList/PublicationType")}
+    links = {el.get("RefType") for el in medline.iterfind("CommentsCorrectionsList/CommentsCorrections")}
+    return [label for label, hit in (
+        ("撤回", "Retracted Publication" in types or links & {"RetractionIn", "RetractedandRepublishedIn"}),
+        ("懸念表明", "ExpressionOfConcernIn" in links),
+        ("訂正あり", links & {"ErratumIn", "CorrectedandRepublishedIn"}),
+    ) if hit]
 
 
 def _search_pubmed(
@@ -1024,6 +1114,7 @@ def _search_pubmed(
         "term": query,
         "retmode": "json",
         "retmax": str(limit),
+        "sort": "relevance",
     }
     if year_from is not None or year_to is not None:
         esearch_params["datetype"] = "pdat"
@@ -1036,6 +1127,12 @@ def _search_pubmed(
     id_list = ((search_json.get("esearchresult") or {}).get("idlist")) if isinstance(search_json, dict) else None
     if not isinstance(id_list, list):
         raise ValueError("PubMed esearch 応答に idlist が無い")
+    found = search_json["esearchresult"]
+    transport.note_total("pubmed", found.get("count"))
+    changed = [f"{kind}: {word}" for group in ("errorlist", "warninglist")
+               for kind, words in (found.get(group) or {}).items() for word in words if word != "No items found."]
+    if changed:
+        transport.note("pubmed", "PubMed が無視か変更した語: " + "; ".join(changed))
     pmids = [str(pid).strip() for pid in id_list if _ASCII_DIGITS.fullmatch(str(pid).strip())][:limit]
     if not pmids:
         return []
@@ -1058,12 +1155,11 @@ def _search_pubmed(
         article = medline.find("Article")
         if article is None:
             continue
-        title_el = article.find("ArticleTitle")
-        title = sanitize_metadata_text("".join(title_el.itertext()) if title_el is not None else "")
+        title = sanitize_metadata_text(fetch._jats_flat(article.find("ArticleTitle")))
 
         abs_parts: list[str] = []
         for abs_node in article.findall("Abstract/AbstractText"):
-            piece = sanitize_metadata_text("".join(abs_node.itertext()))
+            piece = sanitize_metadata_text(fetch._jats_flat(abs_node))
             if not piece:
                 continue
             label = sanitize_metadata_text(abs_node.get("Label"))
@@ -1084,8 +1180,6 @@ def _search_pubmed(
         issue = sanitize_metadata_text(article.findtext("Journal/JournalIssue/Issue")) or None
         pages = sanitize_metadata_text(article.findtext("Pagination/MedlinePgn")) or None
         year, published = _pubmed_pubdate(article)
-        if year is not None and ((year_from is not None and year < year_from) or (year_to is not None and year > year_to)):
-            continue
 
         doi: str | None = None
         pmcid: str | None = None
@@ -1138,6 +1232,7 @@ def _search_pubmed(
             "issue": issue,
             "pages": pages,
             "host_org": "",
+            "notices": _pubmed_notices(medline),
             "cited_by_count": None,
             "abstract": abstract,
             "is_oa": is_oa,
@@ -1145,6 +1240,11 @@ def _search_pubmed(
             "oa_urls": oa_urls,
             "tdm_links": [],
         })
+    lost = set(pmids) - {str(rec["external_ids"]["pmid"]) for rec in out}  # type: ignore[index]
+    if lost and not root.findall("./"):
+        raise ValueError("PubMed efetch 応答に書誌が無い")
+    if lost:
+        transport.note("pubmed", "書誌を読めなかった PMID（書籍の章など）: " + ", ".join(sorted(lost)))
     return out
 
 
@@ -1181,8 +1281,9 @@ def _search_s2(
     url = f"{base_url.rstrip('/')}/paper/search?{urllib.parse.urlencode(params)}"
     raw = transport.get_bytes("s2", endpoint, url, extra_headers=extra_headers, recorded_urls=recorded_urls)
     payload = json.loads(raw.decode("utf-8"))
-    items = payload.get("data") if isinstance(payload, dict) else []
-    if items is None:
+    transport.note_total("s2", payload.get("total"))
+    items = payload.get("data")
+    if items is None and payload.get("total") == 0:
         return []
     if not isinstance(items, list):
         raise ValueError("Semantic Scholar 応答の data が配列ではない")
@@ -1276,11 +1377,14 @@ def _search_arxiv(
     limit: int,
     recorded_urls: list[str],
 ) -> list[dict[str, object]]:
-    search_expr = query if _ARXIV_FIELD_PREFIX.match(query) else f"all:{query}"
-    params = {"search_query": search_expr, "start": "0", "max_results": str(limit)}
+    if year_from is not None or year_to is not None:  # 取ったあとで絞ると、上位 limit 件に入った分しか残らない
+        query = f"({query}) AND submittedDate:[{year_from or 1000}01010000 TO {year_to or 9999}12312359]"
+    params = {"search_query": query, "start": "0", "max_results": str(limit)}
     url = f"{base_url.rstrip('/')}/api/query?{urllib.parse.urlencode(params)}"
     raw_xml = transport.get_bytes("arxiv", endpoint, url, recorded_urls=recorded_urls)
     root = parse_xml_safely(raw_xml)
+
+    transport.note_total("arxiv", _first_text(root, "totalResults"))
 
     atom_ns = "{http://www.w3.org/2005/Atom}"
     arxiv_ns = "{http://arxiv.org/schemas/atom}"
@@ -1400,6 +1504,11 @@ def _search_jstage(
     url = f"{base_url.rstrip('/')}/searchapi/do?{urllib.parse.urlencode(params)}"
     raw_xml = transport.get_bytes("jstage", endpoint, url, recorded_urls=recorded_urls)
     root = parse_xml_safely(raw_xml)
+    # J-STAGE は失敗も HTTP 200 で返す。ERR_001 は該当なし
+    status = _first_text(root, "status")
+    if status.startswith("ERR") and status != "ERR_001":
+        raise ValueError("J-STAGE のエラー応答: " + status)
+    transport.note_total("jstage", 0 if status == "ERR_001" else _first_text(root, "totalResults"))
 
     out: list[dict[str, object]] = []
     for entry in root.iter():
@@ -1873,7 +1982,8 @@ def deduplicate_records(
         if target_idx is None and tkey and tkey in by_tkey:
             cand_idx = by_tkey[tkey]
             existing_pk = cluster_pkeys[cand_idx]
-            if pkey is None or existing_pk is None or existing_pk == pkey:
+            if ((pkey is None or existing_pk is None or existing_pk == pkey)
+                    and not any(_identities_conflict(m, rec) for m in clusters[cand_idx])):
                 target_idx = cand_idx
         if target_idx is None and not pkey and not skeys and not tkey and ukey and ukey in by_ukey:
             target_idx = by_ukey[ukey]
@@ -1921,6 +2031,7 @@ def deduplicate_records(
         abstract = ""
         is_oa = False
         cited_by: dict[str, int] = {}
+        notices: list[str] = []
         oa_candidates: list[str] = []
         tdm_links: list[dict[str, str]] = []
         seen_tdm_urls: set[str] = set()
@@ -1977,6 +2088,7 @@ def deduplicate_records(
                 abstract = m_abs
             if member.get("is_oa") is True:
                 is_oa = True
+            notices += [n for n in member.get("notices") or [] if n not in notices]  # type: ignore[union-attr]
             m_cited = member.get("cited_by_count")
             if db_name and type(m_cited) is int and m_cited >= 0:
                 cited_by[db_name] = max(m_cited, cited_by.get(db_name, 0))
@@ -2029,7 +2141,7 @@ def deduplicate_records(
             elif ext_ids["arxiv"] or "arxiv" in found_in_dbs:
                 pub_hint = "arxiv"
 
-        cited_rep = 0
+        cited_rep: int | None = None  # どの DB にも被引用数が無ければ、0 でなく不明
         for pref_db in ("openalex", "s2", "crossref"):
             if pref_db in cited_by:
                 cited_rep = cited_by[pref_db]
@@ -2056,6 +2168,7 @@ def deduplicate_records(
             "publisher_hint": pub_hint,
             "cited_by_count": cited_rep,
             "cited_by": cited_by,
+            "notices": notices,
             "abstract": abstract,
             "is_oa": is_oa,
             "primary_url": primary_url,
@@ -2153,46 +2266,49 @@ def search_databases(
 
         base_url = effective_bases[db_id]
         endpoint = endpoints[db_id]
+        db_query = query_for(db_id, clean_query)
+        if db_query != clean_query:
+            transport.note(db_id, "この DB での検索式: " + db_query)
         try:
             if db_id == "openalex":
                 db_records = _search_openalex(
-                    transport, endpoint, base_url, clean_query,
+                    transport, endpoint, base_url, db_query,
                     year_from=year_from, year_to=year_to, limit=limit, oa_only=oa_only,
                     recorded_urls=request_urls[db_id],
                 )
             elif db_id == "crossref":
                 db_records = _search_crossref(
-                    transport, endpoint, base_url, clean_query,
+                    transport, endpoint, base_url, db_query,
                     year_from=year_from, year_to=year_to, limit=limit,
                     recorded_urls=request_urls[db_id],
                 )
             elif db_id == "pubmed":
                 db_records = _search_pubmed(
-                    transport, endpoint, base_url, clean_query,
+                    transport, endpoint, base_url, db_query,
                     year_from=year_from, year_to=year_to, limit=limit,
                     recorded_urls=request_urls[db_id],
                 )
             elif db_id == "s2":
                 db_records = _search_s2(
-                    transport, endpoint, base_url, clean_query,
+                    transport, endpoint, base_url, db_query,
                     year_from=year_from, year_to=year_to, limit=limit, oa_only=oa_only,
                     recorded_urls=request_urls[db_id],
                 )
             elif db_id == "arxiv":
                 db_records = _search_arxiv(
-                    transport, endpoint, base_url, clean_query,
+                    transport, endpoint, base_url, db_query,
                     year_from=year_from, year_to=year_to, limit=limit,
                     recorded_urls=request_urls[db_id],
                 )
             elif db_id == "jstage":
                 db_records = _search_jstage(
-                    transport, endpoint, base_url, clean_query,
+                    transport, endpoint, base_url, db_query,
                     year_from=year_from, year_to=year_to, limit=limit,
                     recorded_urls=request_urls[db_id],
                 )
             elif db_id == "cinii":
                 db_records = _search_cinii(
-                    transport, endpoint, base_url, clean_query,
+                    transport, endpoint, base_url, db_query,
                     appid=os.environ.get("IMOZURU_CINII_APPID", "").strip(),
                     year_from=year_from, year_to=year_to, limit=limit,
                     recorded_urls=request_urls[db_id],
@@ -2265,6 +2381,8 @@ def search_databases(
         per_db_hits=per_db_hits,
         request_urls=request_urls,
         limits=limits,
+        totals=transport.totals,
+        notes=transport.notes,
     )
 
 
@@ -2306,14 +2424,15 @@ def _norm_arxiv_only(rec: dict[str, object]) -> str | None:
 
 
 def _identities_conflict(a: dict[str, object], b: dict[str, object]) -> bool:
-    """両者が異なる正規化 DOI または異なる arXiv ID を持つときは別論文とみなす。"""
+    """両者が異なる正規化 DOI、arXiv ID、PMID のどれかを持つときは別論文とみなす。"""
     a_doi, b_doi = _norm_doi_only(a), _norm_doi_only(b)
     if a_doi is not None and b_doi is not None and a_doi != b_doi:
         return True
     a_arx, b_arx = _norm_arxiv_only(a), _norm_arxiv_only(b)
     if a_arx is not None and b_arx is not None and a_arx != b_arx:
         return True
-    return False
+    a_pmid, b_pmid = ((r.get("external_ids") or {}).get("pmid") for r in (a, b))  # type: ignore[union-attr]
+    return bool(a_pmid and b_pmid and a_pmid != b_pmid)
 
 
 def _work_key_rank(wk: str) -> int:
@@ -2364,6 +2483,7 @@ def _merge_existing_candidate(existing: dict[str, object], incoming: dict[str, o
         elif incoming.get("primary_url"):
             merged["primary_url"] = _core.redact_logged_url(str(incoming["primary_url"]))
 
+    merged["notices"] = list(dict.fromkeys([*(merged.get("notices") or []), *(incoming.get("notices") or [])]))
     dbs_old = list(merged.get("found_in_dbs") if isinstance(merged.get("found_in_dbs"), list) else [])
     for db_name in incoming.get("found_in_dbs") if isinstance(incoming.get("found_in_dbs"), list) else []:
         if db_name not in dbs_old:
@@ -2427,6 +2547,7 @@ def save_candidates(topic: Path, candidates: list[dict[str, object]]) -> int:
 
     with _core.topic_lock(lock_path):
         records: list[dict[str, object]] = []
+        unread: list[bytes] = []  # 統合に使えない行（手で足した行、書きかけの行）。消さずに残す
         by_wk: dict[str, int] = {}
         by_pkey: dict[str, int] = {}
         by_skey: dict[str, int] = {}
@@ -2488,7 +2609,7 @@ def save_candidates(topic: Path, candidates: list[dict[str, object]]) -> int:
                 try:
                     row = json.loads(raw_line.rstrip(b"\r").decode("utf-8"))
                 except ValueError:
-                    continue
+                    row = None
                 if isinstance(row, dict) and isinstance(row.get("work_key"), str):
                     idx = len(records)
                     records.append(row)
@@ -2496,6 +2617,8 @@ def save_candidates(topic: Path, candidates: list[dict[str, object]]) -> int:
                     ename = row.get("expected_source_name")
                     if isinstance(ename, str) and fetch.valid_source_name(ename):
                         used_names[ename] = row["work_key"]
+                else:
+                    unread.append(raw_line.rstrip(b"\r") + b"\n")
 
         for item in candidates:
             match_idx = find_match_idx(item)
@@ -2520,7 +2643,7 @@ def save_candidates(topic: Path, candidates: list[dict[str, object]]) -> int:
                 index_record(idx, copied)
 
         body = "".join(json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n" for rec in records)
-        _core.atomic_write_text(cand_path, body)
+        _core.atomic_write_bytes(cand_path, body.encode("utf-8") + b"".join(unread))
     return len(records)
 
 
@@ -2540,11 +2663,12 @@ def append_search_logs(
 
     records_to_append: list[dict[str, object]] = []
     for db_id in report.dbs:
+        sent = query_for(db_id, report.query)  # この DB に実際に送った式
         raw_rec: dict[str, object] = {
             "round": round_num,
             "by": "scholar.py",
             "method": f"scholar:{db_id}",
-            "query": report.query,
+            "query": sent,
             "hits": report.per_db_hits.get(db_id, []),
         }
         if route is not None and route.strip():
@@ -2552,13 +2676,13 @@ def append_search_logs(
         if db_id in err_by_db:
             raw_rec["deadends"] = [{
                 "where": db_id,
-                "query": report.query,
+                "query": sent,
                 "note": redact_free_text(err_by_db[db_id].get("note", "")),
             }]
         elif db_id in skip_by_db:
             raw_rec["deadends"] = [{
                 "where": db_id,
-                "query": report.query,
+                "query": sent,
                 "note": f"skipped_no_appid: {redact_free_text(skip_by_db[db_id].get('note', ''))}",
             }]
 
@@ -2568,6 +2692,8 @@ def append_search_logs(
         normalized["provider_status"] = report.provider_statuses.get(db_id, "unknown")
         normalized["request_urls"] = [_core.redact_logged_url(u) for u in report.request_urls.get(db_id, [])]
         normalized["limits"] = dict(report.limits)
+        if db_id in report.totals:
+            normalized["total"] = report.totals[db_id]
         records_to_append.append(normalized)
 
     return digest.append_records(real_topic, records_to_append)
@@ -2653,12 +2779,18 @@ def _format_tsv_summary(report: SearchReport) -> str:
         f"# scholar search query={report.query} raw={report.dedup_stats.raw_total} "
         f"unique={report.dedup_stats.unique_total} dedup={report.dedup_stats.duplicates_removed}"
     ]
+    for db_id in report.dbs:
+        remarks = [*report.notes.get(db_id, []), *(str(e["note"]) for e in report.provider_errors if e["where"] == db_id)]
+        lines.append(sanitize_metadata_text(
+            f"# {db_id}: {report.provider_statuses[db_id]} 取得 {len(report.per_db_hits[db_id])} / "
+            f"該当 {report.totals.get(db_id, '不明')} {' / '.join(remarks)}"))
     for cand in report.candidates:
         dbs = ",".join(str(d) for d in (cand.get("found_in_dbs") or []))  # type: ignore[union-attr]
         oa_flag = "OA" if cand.get("is_oa") else "PAYWALL"
         year = cand.get("year") or ""
         cited = cand.get("cited_by_count") if cand.get("cited_by_count") is not None else ""
-        title = str(cand.get("title") or "")[:120]
+        notices = "".join(f"【{n}】" for n in cand.get("notices") or [])  # type: ignore[union-attr]
+        title = notices + str(cand.get("title") or "")[:120]
         url = str(cand.get("primary_url") or "")
         name = str(cand.get("expected_source_name") or "")
         lines.append("\t".join(sanitize_metadata_text(x) for x in (year, cited, oa_flag, dbs, name, title, url)))

@@ -49,13 +49,13 @@ git clone https://github.com/u-4/pro-research.git "$env:LOCALAPPDATA\pro-researc
 | その場で更新 | `bash install.sh --update` | `.\install.ps1 -Update` |
 | リンクと自動更新を解除 | `bash install.sh --uninstall` | `.\install.ps1 -Uninstall` |
 
-Codexは`plus`か`pro`、`--gemini-plan`（`-GeminiPlan`）は`pro_ultra`か`plus_free`、`--claude-plan`（`-ClaudePlan`）は`pro`か`max`を選べます。プランは`~/.config/pro-research/models.json`（Windowsは`%LOCALAPPDATA%\pro-research\models.json`）に保存します。解除しても配布ファイルとプラン設定は残ります。Windowsで再登録するときは、導入先の`pro-research-repo`で`.\install.ps1`を実行します。
+Codexは`plus`か`pro`、`--gemini-plan`（`-GeminiPlan`）は`pro_ultra`か`plus_free`、`--claude-plan`（`-ClaudePlan`）は`pro`か`max`を選べます。プランは`~/.config/pro-research/models.json`（Windowsは`%LOCALAPPDATA%\pro-research\models.json`）に保存します。同じファイルに`"research": {"leadEffort": "max"}`のように書くと、思考の強さを`low`、`medium`、`high`、`xhigh`、`max`から選べます。`workerEffort`と`reviewEffort`も同じ書き方です。解除しても配布ファイルとプラン設定は残ります。Windowsで再登録するときは、導入先の`pro-research-repo`で`.\install.ps1`を実行します。
 
 MacとWindowsではログイン時と毎日、更新を試みます。通信できなければ次回に回ります。Linuxでは表示された行を自分の`crontab`（定期実行の一覧）に登録します。解除時はその行だけを取り除きます。手動で管理する場合は初回の自動更新オプションを省きます。
 
 ### Claudeのチャット
 
-1. [Releases](https://github.com/u-4/pro-research/releases)から`pro-research-skill-2.2.0.zip`をダウンロードします。
+1. [Releases](https://github.com/u-4/pro-research/releases)から`pro-research-skill-2.2.1.zip`をダウンロードします。
 2. 「設定 → 機能」で「コード実行とファイル作成」をオンにします。
 3. 「カスタマイズ → スキル」でZIPを展開せずにアップロードし、有効にします。
 
@@ -64,7 +64,7 @@ MacとWindowsではログイン時と毎日、更新を試みます。通信で�
 1. **検索前に調査の地図を作ります。** `authority-map.yaml`に判断軸、必要な一次資料、反対仮説と確認先を書きます。
 2. **総説から原著、付録や原データまで2段階でたどります。** 訂正・撤回、PMDA電子添文・審査報告書、厚労省通知、日米欧の回収情報を調べ、反証と有害事象を独立に点検します。
 3. **Python標準ライブラリで検証します。** `ledger.py`は原文の行番号と逐語引用を照合し、`pubmed_search.py --verify-csv`はPubMedの実在を確認します。`biblio.py`は検索経路を記録し、`report_lint.py`は一般名の優先と禁止表現を検査します。オンライン照合には通信が必要です。
-4. **契約サービスに尋ねる質問を作ります。** OpenEvidenceとUpToDate Expert AI向けの【本文確認】と【総合調査】を日本語で用意します。`research_bridge.py`で個人情報などの混入を検査します。本人が送信し、回答で引用された原著へ戻ります。
+4. **論文の中身まで確かめる質問を作ります。** 公開資料で確定した事項は前提に置き、本文・原表・付録やUpToDateトピック本文を読むと判断が変わり得る論点に絞ります。OpenEvidenceとUpToDate Expert AI向けの【本文確認】と【総合調査】を日本語で用意します。`research_bridge.py`は個人情報などの混入を、`report_lint.py`は確認箇所のない短い質問を検査します。本人が送信し、回答で引用された原著へ戻ります。
 5. **結論を変える誤りを別の担当が点検します。** 親会話の履歴を渡さずに重大な誤り（Blocker）を探し、医学の報告は冒頭の「要約と推奨」に結論が逆転する例外を残した6節構成にします。独立レビューができないときは明記します。
 6. **検証済みの`report.md`を再調査せず4形式に変換します。** 既定のHTML、5列以上の広幅表のページをA4横に切り替える縦横混在PDF、Markdown、Googleドキュメントに対応します。認証済みのAntigravityでは直接作成し、未認証時やClaudeでは取込用MarkdownとHTMLを保存します。
 

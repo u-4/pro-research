@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-pubmed_search.py  ―  codex-refs スキル用の「決定論的 PubMed 取得ツール」
+pubmed_search.py  ―  決定論的 PubMed 取得ツール
 
-変更（medical-evidence-research 0.4.1、2026-10-26）:
-  codex-refs cc26ed5 の写しから、--quote と --note を繰り返し渡せるようにし、
+変更（2026-10-26）:
+  前身の版から、--quote と --note を繰り返し渡せるようにし、
   同じ PMID の複数の文をすべて照合し、--quote を使ったのに文の無い PMID は
   書き込まず終了コード 5 を返すようにした（以前は最後の --quote だけが使われ、
   残りの PMID が引用なしで黙って書き込まれた）。
@@ -51,18 +51,21 @@ LLM 側にしてほしいこと（このスクリプトがやらないこと）:
 
   芋づる（参考文献・被引用・類似・著者・本文の参考文献）は同じフォルダの citation_chain.py。
 
-終了コード:  0=成功(1件以上) / 3=ヒット0件 / 4=接続/キー異常 / 5=原文不一致あり / 1=その他エラー
+終了コード:  0=成功(1件以上) / 3=ヒット0件か照合できる引用なし / 4=接続/キー異常 /
+             5=原文の不一致、書誌を取れない PMID、理由の無い撤回論文のどれかがある / 1=その他エラー
 
-CSV 列(codex-refs スキーマと一致):
+CSV 列:
   PubMed_ID, Author, Year, Title, Journal, Volume, Issue, Pages, doi, abstract,
   whats_interesting1, whats_interesting2, whats_interesting3, whats_interesting4, whats_interesting5
 """
 
 import argparse
 import csv
+import difflib
 import http.client
 import io
 import os
+import re
 import sys
 import time
 import urllib.parse
@@ -70,7 +73,7 @@ import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
 
-# Windows の cp932 端末でも UTF-8 で出力（cec-sheet と同じ作法）
+# Windows の cp932 端末でも UTF-8 で出力
 def utf8_console():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -78,7 +81,7 @@ def utf8_console():
 
 ESEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
-USER_AGENT = "codex-refs-pubmed-search/1.0 (research use)"
+USER_AGENT = "pro-research-pubmed-search/1.0 (research use)"
 
 FIELDNAMES = [
     "PubMed_ID", "Author", "Year", "Title", "Journal", "Volume", "Issue",
@@ -88,7 +91,9 @@ FIELDNAMES = [
 ]
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SKILL_DIR = os.path.dirname(SCRIPT_DIR)  # skills/codex-refs
+SKILL_DIR = os.path.dirname(SCRIPT_DIR)
+sys.path.insert(0, SCRIPT_DIR)
+import _core  # noqa: E402  引用の照合は台帳と同じ規則を使う
 
 
 # ============================================================
@@ -139,6 +144,7 @@ def _http_get(url, params, timeout=60, max_retry=4):
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
+            e.close()
             last_err = e
             if e.code in (429, 500, 502, 503, 504) and attempt < max_retry:
                 sys.stderr.write(f"  [retry] HTTP {e.code} → {backoff:.0f}s 待機して再試行\n")
@@ -169,16 +175,42 @@ def esearch(query, retmax=8, sort="relevance", mindate=None, maxdate=None):
         "db": "pubmed", "term": query, "retmax": retmax,
         "retmode": "json", "sort": sort,
     }
-    if mindate:
-        params.update(datetype="pdat", mindate=mindate, maxdate=maxdate or "3000")
-    data = json.loads(_http_get(ESEARCH, params))
-    res = data.get("esearchresult", {})
-    return int(res.get("count", 0)), res.get("idlist", [])
+    if mindate or maxdate:
+        params.update(datetype="pdat", mindate=mindate or "1000", maxdate=maxdate or "3000")
+    # NCBI は障害も HTTP 200 で返し、本文に生の改行が入ることがある
+    res = json.loads(_http_get(ESEARCH, params), strict=False).get("esearchresult") or {}
+    if res.get("ERROR") or "idlist" not in res:
+        raise RuntimeError("PubMed が検索を処理できませんでした（0 件ではない）: "
+                           + " ".join(str(res.get("ERROR") or "idlist が無い").split())[:200])
+    for group in ("errorlist", "warninglist"):
+        for kind, words in (res.get(group) or {}).items():
+            if words := [str(w) for w in words if w != "No items found."]:
+                print(f"[esearch] 検索式の一部が無視か変更されました（{kind}）: {'; '.join(words)}")
+    return int(res["count"]), res["idlist"]
 
 
 # ============================================================
-# efetch: PMID 一覧 → 書誌 dict（cec-sheet の解析ロジックを流用）
+# efetch: PMID 一覧 → 書誌 dict
 # ============================================================
+def _text(el):
+    """itertext と同じ。数字の直後の上付きの数だけ ^ を付ける（10<sup>9</sup>/L を 109/L にしない）。"""
+    out = el.text or ""
+    for child in el:
+        inner = _text(child)
+        if child.tag == "sup" and out[-1:].isdigit() and re.match(r"[-+−–]?\d", inner):
+            inner = "^" + inner
+        out += inner + (child.tail or "")
+    return out
+
+
+def _flags(ptypes, notices):
+    """撤回・懸念表明・訂正。採否と読み方が変わるので、候補の一覧と照合の両方で見せる。"""
+    return [label for label, hit in (
+        ("撤回", "Retracted Publication" in ptypes or notices & {"RetractionIn", "RetractedandRepublishedIn"}),
+        ("懸念表明", "ExpressionOfConcernIn" in notices),
+        ("訂正あり", notices & {"ErratumIn", "CorrectedandRepublishedIn"})) if hit]
+
+
 def efetch(pmids):
     uniq = list(dict.fromkeys(p for p in pmids if p))
     if not uniq:
@@ -193,7 +225,7 @@ def efetch(pmids):
         if article is None:
             continue
         at = article.find("ArticleTitle")
-        title = "".join(at.itertext()) if at is not None else ""
+        title = _text(at) if at is not None else ""
         journal = article.find("Journal")
         iso = ""
         ji = None
@@ -225,7 +257,7 @@ def efetch(pmids):
             for aid in art.findall("./PubmedData/ArticleIdList/ArticleId"):
                 if aid.get("IdType") == "doi":
                     doi = aid.text or ""
-        abst = " ".join("".join(a.itertext()) for a in article.findall(".//Abstract/AbstractText"))
+        abst = " ".join(_text(a) for a in article.findall(".//Abstract/AbstractText"))
         # 論文種別（RCT/SR/MA の機械的な 1 次ふるい用。CSV には書かない）
         ptypes = [pt.text or "" for pt in article.findall(".//PublicationTypeList/PublicationType")]
         out[pmid] = {
@@ -233,6 +265,8 @@ def efetch(pmids):
             "Title": title, "Journal": iso, "Volume": vol, "Issue": issue,
             "Pages": pages, "doi": doi, "abstract": abst,
             "_pubtypes": ptypes,
+            "_flags": _flags(ptypes, {n.get("RefType") for n in
+                                      mc.findall("CommentsCorrectionsList/CommentsCorrections")}),
         }
     return out
 
@@ -260,28 +294,26 @@ def _norm(s):
     for a, b in (("‘", "'"), ("’", "'"), ("“", '"'), ("”", '"'),
                  ("–", "-"), ("—", "-"), ("−", "-"), ("‐", "-")):
         s = s.replace(a, b)
-    return " ".join(s.split())
+    return " ".join(s.replace("^", "").split())
 
 
 def verify_quote(rec, quote):
-    """quote が title+abstract にそのまま在れば (True, "")。
-    「…」で区切った断片は、順番どおりに在ればよい（省略を許すが言い換えは許さない）。
-    無ければ (False, いちばん近い文)。"""
-    import difflib
-    import re
+    """quote が title+abstract にそのまま在れば (True, "")、無ければ (False, 理由)。
+
+    「…」で区切った断片は、順番どおりに在ればよい（省略を許すが言い換えは許さない）。規則は台帳と同じ。
+    台帳が警告にとどめる否定の語や比較の記号の切り落としは、前後の文を残せない表では不一致とする。"""
     src = _norm(rec.get("Title", "") + " " + rec.get("abstract", ""))
     parts = [_norm(p) for p in re.split(r"…|\.\.\.", quote) if _norm(p)]
     if not parts:
-        return False, "（引用が空）"
-    pos = 0
-    for p in parts:
-        i = src.find(p, pos)
-        if i < 0:
-            sents = re.split(r"(?<=[.!?])\s+", src)
-            best = max(sents, key=lambda s: difflib.SequenceMatcher(None, p, s).ratio(), default="")
-            return False, best
-        pos = i + len(p)
-    return True, ""
+        return False, "引用が空"
+    check = _core.verify_quote_lines([src], "", {"text": "…".join(parts), "line": 1}, strict_omission=True)
+    if check.warnings:
+        return False, "。".join([*check.warnings, "この表には、前後の語まで含めて写し直す"])
+    if check.ok:
+        return True, ""
+    near = max(re.split(r"(?<=[.!?])\s+", src), key=lambda s: difflib.SequenceMatcher(None, parts[0], s).ratio())
+    why = "抄録にそのまま無い" if "見つからない" in check.reason else check.reason
+    return False, f"{why}。近い文は「{near}」"
 
 
 def parse_quotes(spec):
@@ -320,8 +352,19 @@ def verify_csv(path):
     """refs CSV 内の ｜原文:"..." を、PubMed から抄録を取り直して全件照合する（最終チェック）。"""
     with open(path, "r", encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f, strict=True))
+    if not rows or "PubMed_ID" not in rows[0]:
+        print("[verify] 未検査: 行か PubMed_ID 列がありません")
+        return 3
     recs = efetch_many([r.get("PubMed_ID", "") for r in rows])
-    n_q, bad, noquote = 0, [], []
+    n_q, bad, noquote, problems = 0, [], [], []
+    for r in rows:
+        pmid, note = r.get("PubMed_ID", ""), " ".join(r.get(c) or "" for c in FIELDNAMES[10:])
+        if not (pmid or "").strip():
+            problems.append(f"PubMed_ID が空の行（{(r.get('Title') or '題名なし')[:40]}）: 番号を入れるか、行を消す")
+        elif pmid not in recs:
+            problems.append(f"PMID {pmid}: PubMed から書誌を取得できない（番号の誤りか書籍の章）")
+        elif "撤回" in recs[pmid].get("_flags", []) and "撤回" not in note:
+            problems.append(f"PMID {pmid}: 撤回論文。使わないか、--note に「撤回」と書いて採用理由を残す")
     for r in rows:
         pmid = r.get("PubMed_ID", "")
         qs = []
@@ -332,16 +375,21 @@ def verify_csv(path):
             continue
         for q in qs:
             n_q += 1
-            ok, near = verify_quote(recs.get(pmid, {}), q)
-            if not ok:
-                bad.append((pmid, q, near))
+            ok, reason = verify_quote(recs.get(pmid, {}), q)
+            if not ok and pmid in recs:
+                bad.append((pmid, q, reason))
     print(f"[verify] {len(rows)} 件中 原文つき {len(rows) - len(noquote)} 件・引用 {n_q} 本を照合")
-    for pmid, q, near in bad:
-        print(f"  ✗ PMID {pmid}: 抄録に無い →「{q}」\n      近い文:「{near}」")
+    for pmid, q, reason in bad:
+        print(f"  ✗ PMID {pmid}: 「{q}」\n      {reason}")
+    for problem in problems:
+        print(f"  ✗ {problem}")
     if noquote:
         print(f"  （原文なし）PMID: {', '.join(noquote)}")
-    print("[verify] OK: 全引用が抄録に在る" if not bad else f"[verify] NG: {len(bad)} 本が不一致")
-    return 0 if not bad else 5
+    if bad or problems:
+        print(f"[verify] NG: 引用の不一致 {len(bad)} 本・書誌の問題 {len(problems)} 件")
+        return 5
+    print("[verify] OK: 全引用が抄録に在る" if n_q else "[verify] 未検査: 照合できる引用がありません")
+    return 0 if n_q else 3
 
 
 # ============================================================
@@ -413,7 +461,8 @@ def _fmt_candidate(rec, abstract_chars=320):
     au = rec.get("Author", "").split(";")[0].strip() or "—"
     nauth = len([a for a in rec.get("Author", "").split(";") if a.strip()])
     who = au + (" et al." if nauth > 1 else "")
-    head = (f"  PMID {rec['PubMed_ID']:>9} | {rec.get('Year','????'):>4} | {who} | "
+    badge = "".join(f"【{f}】" for f in rec.get("_flags", []))
+    head = (f"  {badge}PMID {rec['PubMed_ID']:>9} | {rec.get('Year','????'):>4} | {who} | "
             f"{rec.get('Journal','')} | {rec.get('Title','')}")
     doi = rec.get("doi", "")
     meta = f"      doi: {doi}" if doi else "      doi: —"
@@ -425,7 +474,7 @@ def _fmt_candidate(rec, abstract_chars=320):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="決定論的 PubMed 取得ツール（codex-refs 用）")
+    ap = argparse.ArgumentParser(description="決定論的 PubMed 取得ツール")
     ap.add_argument("--query", help="PubMed 検索式")
     ap.add_argument("--keep", help="確定する PMID（カンマ区切り）。--query 不要")
     ap.add_argument("--note", action="append",
@@ -471,9 +520,6 @@ def main():
         if args.keep:
             pmids = [p.strip() for p in args.keep.split(",") if p.strip()]
             recs = efetch_many(pmids)
-            missing = [p for p in pmids if p not in recs]
-            if missing:
-                sys.stderr.write(f"[warn] efetch で取得できなかった PMID: {', '.join(missing)}\n")
         elif args.query:
             cnt, ids = esearch(args.query, retmax=args.retmax, sort=args.sort,
                                mindate=args.mindate, maxdate=args.maxdate)
@@ -483,6 +529,7 @@ def main():
                 sys.exit(3)
             if cnt > 2000:
                 sys.stderr.write(f"[hint] ヒットが多すぎ({cnt}件)。relevance上位{len(ids)}件のみ表示。絞り込み推奨。\n")
+            pmids = ids
             recs = efetch_many(ids)
         else:
             ap.error("--query か --keep のどちらかが必要です")
@@ -490,6 +537,9 @@ def main():
         print(f"[error] 取得失敗: {e}")
         sys.exit(1)
 
+    missing = [p for p in pmids if p not in recs]
+    if missing:
+        print(f"[未取得] 書誌を取れなかった PMID: {', '.join(missing)}（書籍の章か誤った番号。PubMed の頁で確かめる）")
     if not recs:
         print("[結果] 書誌を取得できませんでした。")
         sys.exit(3)
@@ -506,7 +556,7 @@ def main():
         print("\n[peek] CSV 未書込。abstract を読んで relevance を判断し、"
               "必要なら別クエリで再 --peek（広げる/絞る/同義語/MeSH）。"
               "良ければ --keep <PMID,...> --note \"PMID=理由\" --out <csv> で確定。")
-        sys.exit(0)
+        sys.exit(5 if args.keep and missing else 0)
 
     # --note / --quote は繰り返し渡せる（以前は最後の 1 つだけが使われ、残りが黙って捨てられた）
     notes = parse_notes("; ".join(args.note) if args.note else None, list(recs.keys()))
@@ -520,13 +570,13 @@ def main():
                 continue
             tags, bad = [], False
             for q in qs:
-                ok, near = verify_quote(recs[pmid], q)
+                ok, reason = verify_quote(recs[pmid], q)
                 if ok:
                     tags.append(quote_tag(q))
                 else:
                     bad = True
-                    print(f"\n[quote ✗] PMID {pmid}: 引用が抄録にそのまま無い → 書き込まない\n"
-                          f"    渡した文:「{q}」\n    近い文  :「{near}」")
+                    print(f"\n[quote ✗] PMID {pmid}: 引用が抄録と一致しない → 書き込まない\n"
+                          f"    渡した文:「{q}」\n    {reason}")
             if bad:
                 rejected.append(pmid)
             else:
@@ -551,7 +601,7 @@ def main():
         print("  原文不一致で未書込 PMID: " + ", ".join(rejected) + "（抄録の文をそのまま写して再実行）")
     if unquoted:
         print("  引用なしで未書込 PMID: " + ", ".join(unquoted))
-    if rejected or unquoted:
+    if rejected or unquoted or (args.keep and missing):
         sys.exit(5)
     sys.exit(0)
 

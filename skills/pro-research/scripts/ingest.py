@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -28,6 +29,7 @@ import re
 import stat
 import sys
 import tempfile
+import unicodedata
 import urllib.parse
 from pathlib import Path
 
@@ -77,7 +79,10 @@ def _valid_http_url(url: str) -> str:
 
 def _safe_source_name(raw_stem: str) -> str:
     """ファイル名の語幹を sources/ で安全な単一ファイル名に整える。"""
-    candidate = raw_stem.strip()
+    raw = unicodedata.normalize("NFC", raw_stem.strip()).encode("utf-8", "ignore")
+    if len(raw) > fetch.MAX_NAME_BYTES:  # 長い題名は上限で切る。書き出しが同じ本文と付録は、元の名前から作る8字で分ける
+        raw = raw[:fetch.MAX_NAME_BYTES - 9] + b"-" + hashlib.sha256(raw).hexdigest()[:8].encode()
+    candidate = raw.decode("utf-8", "ignore").rstrip(" .")
     if fetch.valid_source_name(candidate):
         return candidate
     cleaned = re.sub(r"[/\\:<>\"|?*\s\x00-\x1f\x7f-\x9f]+", "-", candidate).strip(" .")
@@ -154,6 +159,7 @@ def _check_provenance(origin: object, published: object) -> tuple[str | None, st
     )
 
 
+@fetch.recorded_save()
 def ingest_file(
     src_path: Path,
     sources_dir: Path,
@@ -203,13 +209,18 @@ def ingest_file(
         print(f"FAIL\t{src_path.name}\t出典・公開日の指定が不正（{fetch.clean(str(e))}）")
         return 1
 
-    effective_name = name or str(sidecar_meta.get("name") or "").strip() or _safe_source_name(src_path.stem)
+    effective_name = unicodedata.normalize(
+        "NFC", name or str(sidecar_meta.get("name") or "").strip() or _safe_source_name(src_path.stem))
     if not effective_name or not fetch.valid_source_name(effective_name):
-        print(f"FAIL\t{effective_name or src_path.name!r}\t原文の名前は単一のファイル名にする")
+        print(f"FAIL\t{effective_name or src_path.name!r}\t原文の名前は{fetch.MAX_NAME_BYTES}バイト以内の単一のファイル名にする")
         return 1
 
     effective_short_ok = bool(short_ok or sidecar_meta.get("short_ok"))
-    effective_url = _valid_http_url(url) or _valid_http_url(str(sidecar_meta.get("url") or ""))
+    given_url = url.strip() or str(sidecar_meta.get("url") or "").strip()
+    effective_url = _valid_http_url(given_url)
+    if given_url and not effective_url:  # 黙って捨てると、出典の無い原文が OK になる
+        print(f"FAIL\t{effective_name}\tURL は http:// か https:// から書く（{fetch.clean(given_url)[:200]}）")
+        return 1
 
     try:
         data = _read_bounded(canon_src)
@@ -239,7 +250,7 @@ def ingest_file(
                         text, ocr_note = fetch.ocr_if_longer(saved, text)
                     # ページ区切り（\f）があれば、検査を通ったあと <名前>.pages.json も一緒に sources/ へ移る
                     code = fetch.verify_and_save(
-                        effective_name, text, saved, kept, sources_dir, ocr_note,
+                        effective_name, text, saved, kept, sources_dir, ocr_note, url=effective_url,
                         short_ok=effective_short_ok, meta=meta
                     )
             elif ext in {".html", ".htm"}:
@@ -253,18 +264,24 @@ def ingest_file(
                 # 検査できなくても取り込みは止めない（画像の数えが無いだけの、従来どおりの判定になる）
                 images = fetch._inspect_response_images(data, "text/html", base_url)  # 中で inspect_html_images を呼ぶ
                 code = fetch.verify_and_save(
-                    effective_name, text, saved, kept, sources_dir, short_ok=effective_short_ok,
+                    effective_name, text, saved, kept, sources_dir, url=effective_url, short_ok=effective_short_ok,
                     html_images=images, meta=meta
                 )
             else:
                 text = fetch.decode_text(data).replace("\r\n", "\n").replace("\r", "\n")
                 if not effective_url:
                     effective_url = _extract_url_from_text(text)
+                    if effective_url:
+                        print(f"注意: {effective_name}の URL は本文の冒頭から採った（{fetch.clean(effective_url)[:200]}）。"
+                              "違うときは --url を付けて取り込み直す", file=sys.stderr)
                 kept = saved = work / f"{effective_name}.md"
                 kept.write_text(text, encoding="utf-8", newline=fetch.SOURCE_NEWLINE)
                 code = fetch.verify_and_save(
-                    effective_name, text, saved, kept, sources_dir, short_ok=effective_short_ok
+                    effective_name, text, saved, kept, sources_dir, url=effective_url, short_ok=effective_short_ok
                 )
+    except (FileExistsError, TimeoutError) as e:
+        buf.write(f"FAIL\t{effective_name}\t{e}\n")
+        code = 1
     finally:
         sys.stdout.write(buf.getvalue())
 

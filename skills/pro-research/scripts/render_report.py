@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import hashlib
 from html import escape, unescape
 from html.parser import HTMLParser
+from itertools import pairwise
 import json
 import os
 from pathlib import Path
@@ -56,18 +57,22 @@ button { padding: .6em 1em; font-weight: bold; font-family: inherit; border: 2px
 button:hover { text-decoration: underline; }
 output { display: inline-block; margin-left: .7em; font-size: 14px; }
 @page { size: A4 portrait; margin: 14mm; }
+@page upright { size: A4 portrait; margin: 14mm; }
 @page wide { size: A4 landscape; margin: 12mm; }
 @media print {
   body { border: 0; font-size: 15px; line-height: 1.6; }
-  main { margin: 0; padding: 0; max-width: none; }
+  /* A named portrait page: WeasyPrint stays on the landscape page when what follows a wide table has no name. */
+  main { margin: 0; padding: 0; max-width: none; page: upright; }
   h1 { font-size: 24px; }
-  h2 { margin: .95em 0 .45em; font-size: 19px; page: auto; }
+  h2 { margin: .95em 0 .45em; font-size: 19px; }
   h3 { font-size: 17px; }
   button, output, textarea { display: none !important; }
   .table-wrap { overflow: visible; margin: 0; }
   .wide-table-section { page: wide; }
-  h3:has(+ .wide-table-section), h3:has(+ p + .wide-table-section),
-  h3 + p:has(+ .wide-table-section) { page: wide; }
+  /* The heading and the sentence above a wide table go with it. The last rule is the same for WeasyPrint only. */
+  :is(h2, h3, h4):has(+ .wide-table-section), :is(h2, h3, h4):has(+ p + .wide-table-section),
+  :is(h2, h3, h4) + p:has(+ .wide-table-section) { page: wide; }
+  :is(h2, h3, h4):has(+ p:has(+ .wide-table-section)) { page: wide; }
   h2:has(+ h3 + p), p:has(+ .prompt) { break-after: avoid; }
   h3 + p, li { break-inside: avoid; }
   .quantity { display: inline-block; max-width: 100%; }
@@ -119,8 +124,30 @@ document.querySelectorAll('.prompt button').forEach(button => {
 ALERTS = {"NOTE": "補足", "TIP": "ヒント", "IMPORTANT": "重要", "WARNING": "警告", "CAUTION": "注意"}
 HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
 LIST = re.compile(r"^( *)([-+*]|\d+[.)])\s+(.*)")
-INLINE = re.compile(r"`([^`\n]+)`|(!?)\[([^\]\n]*)\]\(([^\s()]*(?:\([^\s()]*\)[^\s()]*)*)\)"
-                    r"|\*\*(.+?)\*\*|__(.+?)__|~~(.+?)~~|\*([^*\n]+)\*|<(https://[^\s<>]+)>")
+LINK = r'(!?)\[((?:[^\[\]\n]|\[[^\[\]\n]*\])*)\]\(([^\s()]*(?:\([^\s()]*\)[^\s()]*)*)(?:\s+"[^"\n]*")?\)'
+ATTRIBUTES = r"""(?:\s+[a-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))*"""
+# FORMATは外しても前後の文がつながるタグ。LAYOUTのタグをただ外すと、前後の数字がくっつく。
+FORMAT = "a|b|code|col|colgroup|del|em|font|i|ins|kbd|m(?:ark)|s|small|span|strike|strong|su[bp]|tbody|tfoot|thead|u"
+LAYOUT = "blockquote|br|caption|center|details|div|h[1-6r]|img|li|ol|p|pre|script|style|summary|table|td|th|tr|ul"
+TAG = rf"<(?P<close>/?)(?P<tag>(?P<format>{FORMAT})|{LAYOUT}){ATTRIBUTES}\s*/?>"
+INLINE = re.compile(rf"`([^`\n]+)`|{LINK}" r"|\*\*(.+?)\*\*(?!\*)|__(.+?)__|~~(.+?)~~|\*((?:[^*\n]|\*\*[^*\n]+\*\*)+)\*(?!\*)"
+                    r"|<(https?://[^\s<>]+)>|\\([!-/:-@\[-`{-~])|&#?\w+;|<!-- -->|" + TAG, re.I)
+# URLに使える字。空白、括弧、縦棒、日本語で終わる。re.Iのままだと、範囲に入るケルビン記号のためにkまで外れる。
+URL = r"""(?-i:[^\s\x7f-\U0010ffff<>()\[\]{}|\\^`"*])"""
+# リンク先に見えるもの。「中央値12[8–15](n=48)」の(n=48)は違うので、角括弧を文字として残す。
+TARGET = r"\s*<?(?:[#/~.]|(?!doi:|10\.\d)[^\s()=]*(?:[a-z_]{2}[^\s()=]*/|\.[a-z]))"
+TOKEN = re.compile(rf"""
+    (?<!`)(`+)(?!`).*?(?<!`)\1(?!`) | \\.                           # コードとエスケープした記号は触らない
+    | (?P<comment><!--.*?-->) | {TAG}
+    | (?P<url>https?://(?:{URL}|\({URL}*\)|\*(?=[a-z\d%&+/=]))+)
+    | (?P<plain>(?-i:(?<![a-z*])\*(?=\d))                           # 遺伝子型の「CYP2C19*2」「*2/*3」
+        | (?<=(?<![\da-z.])10)\*\*(?=\d)                           # 「10**9」。「HR**0.75**」は太字
+        | (?<![^\s、，,;；（(])\*+(?=[：:])                            # 凡例の「*：P<0.05、**：P<0.01」
+        | <(?=[/?]?[a-z]|!)(?!https?://)                            # 「体重<kg>」「SBP<baseline」と、閉じていないコメント
+        | (?<!!)\[(?=[^\]]+\]:|[^\]]*\]\((?!{TARGET}))               # 「[1]: 文献名」と「12[8–15](n=48)」
+        | (?<!\S)>(?=(?:(?<=[-+*.)]\s>)\s*)?[\d=]))                 # 「>65歳」と、項目の「- > 65歳」
+    | (?<![*\\])\*\*(?![\s*])(?P<bold>(?:`[^`]*`|\\.|\*(?!\*)|[^`\\*|])+?)(?<!\s)\*\*(?!\*)
+    """, re.I | re.X)
 
 
 def inline(text):
@@ -130,19 +157,17 @@ def inline(text):
         if m[1] is not None:
             out.append("<code>" + escape(m[1]) + "</code>")
         elif m[3] is not None:
-            label = escape(m[3])
+            label = inline(m[3])
             out.append(label if m[2] else f'<a href="{escape(m[4])}">{label}</a>')
         elif m[9]:
             out.append(f'<a href="{escape(m[9])}">{escape(m[9])}</a>')
+        elif body := m[5] or m[6] or m[7] or m[8]:
+            tag = "em" if m[8] else "del" if m[7] else "strong"
+            out.append(f"<{tag}>{inline(body)}</{tag}>")
         else:
-            tag = "strong" if m[5] or m[6] else "del" if m[7] else "em"
-            out.append(f"<{tag}>{escape(m[5] or m[6] or m[7] or m[8])}</{tag}>")
+            out.append(escape(m[10]) if m[10] else m[0])
         last = m.end()
     return "".join(out) + escape(text[last:])
-
-
-def cells(line):
-    return [part.strip().replace(r"\|", "|") for part in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
 
 
 def fallback(lines):
@@ -154,10 +179,8 @@ def fallback(lines):
         if not line.strip():
             continue
         if fence := report_lint.FENCE.match(line):
-            marker = fence[1]
-            stop = re.compile(r" {0,3}" + marker[0] + "{" + str(len(marker)) + r",}\s*")
             j = i
-            while i < len(lines) and not stop.fullmatch(lines[i]):
+            while i < len(lines) and not report_lint.closes(lines[i], fence[1]):
                 i += 1
             code = escape("\n".join(lines[j:i]))
             out.append(f'<pre class="{escape(line[fence.end():].strip())}"><code>{code}</code></pre>')
@@ -172,14 +195,13 @@ def fallback(lines):
                 i += 1
             quote = [re.sub(r"^ *> ?", "", x) for x in group]
             out.append("<blockquote>" + fallback(quote) + "</blockquote>")
-        elif "|" in line and i < len(lines) and len(cells(line)) == len(cells(lines[i])) and all(
-                re.fullmatch(r":?-+:?", v) for v in cells(lines[i])):
-            names = cells(line)
+        elif i < len(lines) and report_lint.table_head(line, lines[i]):
+            names = report_lint.cells(line)
             out.append("<table><thead><tr>" + "".join(f"<th>{inline(v)}</th>" for v in names)
                        + "</tr></thead><tbody>")
             i += 1
             while i < len(lines) and "|" in lines[i]:
-                row = (cells(lines[i]) + [""] * len(names))[:len(names)]
+                row = (report_lint.cells(lines[i]) + [""] * len(names))[:len(names)]
                 out.append("<tr>" + "".join(f"<td>{inline(v)}</td>" for v in row) + "</tr>")
                 i += 1
             out.append("</tbody></table>")
@@ -213,23 +235,78 @@ def fallback(lines):
     return "\n".join(out)
 
 
+def protect(text, docs):
+    """Rewrite the inline forms that a Markdown parser would drop, double or fuse."""
+    word = re.compile(r"[^\W_]").match
+
+    def swap(m):
+        before, after = text[:m.start()][-1:], text[m.end():][:1]
+        if m["plain"]:
+            return "".join("\\" + c if docs else f"&#{ord(c)};" for c in m[0])
+        if m["url"]:
+            # 囲まないと、Pandocは直後の「（2020年）を参照」まで宛先に入れ、内蔵の変換はリンクにしない。
+            address = m[0].rstrip(".,:;!?'")
+            linked = (text.endswith(("](", "<", "[", '"', "'", "="), 0, m.start())
+                      or re.match(r"[^\[\]<]*(?:\]\(|</a>)", text[m.end():], re.I))
+            return m[0] if docs or linked else f"<{address}>{m[0][len(address):]}"
+        if m["bold"]:
+            # CommonMarkは「**用量：**5」のように、約物と文字の間にある星印を強調の終わりとみなさない。
+            inner = protect(m["bold"], docs)
+            opens, closes = word(inner) or not word(before), word(inner[-1:]) or not word(after)
+            if opens and closes:
+                return f"**{inner}**"
+            if not docs:  # 空のコメントを挟むと、強調の境になる。
+                return ("" if opens else "<!-- -->") + f"**{inner}**" + ("" if closes else "<!-- -->")
+            head, core, tail = re.fullmatch(r"([「『（【〈《]*)(.*?)([」』）】〉》、。：；！？％%:;,.!?]*)", inner).groups()
+            return f"{head}**{core}**{tail}" if word(core) and word(core[-1]) else inner
+        tag = (m["tag"] or "").lower()
+        if not tag or not docs and tag in TAGS | {"br", "hr", "img"}:
+            return "" if m["comment"] else m[0]
+        if m["format"] and not (tag in ("sub", "sup") and m["close"] and after.isdigit()):
+            return "^" if tag == "sup" and not m["close"] else ""
+        return "　" if docs else "<br>"
+    return TOKEN.sub(swap, text)
+
+
 def safe_url(url):
     if re.search(r"[\s\\\x00-\x1f]", url):
         return False
     try:
         parts = urlsplit(url)
         return (url.startswith("#") and len(url) > 1 or
-                parts.scheme == "https" and bool(parts.hostname) and parts.username is None)
+                parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None)
     except ValueError:
         return False
 
 
+def long_comment(line, below):
+    """Where a comment opens and how many rows below it ends, or None. Code, an escaped "<!--" and an unclosed comment stay text."""
+    for m in TOKEN.finditer(line):
+        if m["plain"] == "<" and line.startswith("<!--", m.start()) and line.count("`", 0, m.start()) % 2 == 0:
+            fenced = False
+            for rows, row in enumerate(below, 1):
+                if report_lint.FENCE.match(row):
+                    fenced = not fenced  # 図の矢印「-->」は、コメントの終わりではない
+                elif "-->" in row and not fenced:
+                    return m.start(), rows
+                elif not row.strip() and line[:m.start()].strip():
+                    break  # 文の途中で始まるコメントは、段落の終わりまでに閉じる
+            break
+    return None
+
+
 def prepare_markdown(text, docs=False):
     """Keep code literal. Convert alerts, drop raw tags and prevent remote image imports."""
-    lines, fence = [], None
-    for line in text.splitlines():
+    rows = [*text.splitlines(), ""]
+    lines, fence, nested, listed, hidden = [], None, None, False, 0
+    for number, (line, below) in enumerate(pairwise(rows), 1):
+        if hidden:  # 前の行で始まったコメントの続き
+            hidden -= 1
+            if hidden:
+                continue
+            line = line.partition("-->")[2]
         if fence:
-            if re.fullmatch(r" {0,3}" + fence[0] + "{" + str(len(fence)) + r",}\s*", line):
+            if report_lint.closes(line, fence):
                 fence = None
         elif opening := report_lint.FENCE.match(line):
             fence = opening[1]
@@ -242,12 +319,23 @@ def prepare_markdown(text, docs=False):
             alert = re.match(r"^ {0,3}> *\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$", line)
             if alert:
                 line = ("" if docs else "> ") + "**" + ALERTS[alert[1]] + "** " + alert[2]
+            # 引用やリストの中のコード欄、リストの外で4字以上の字下げをした行、行をまたぐ`…`は、書いたとおりに渡す。
+            listed = bool(LIST.match(line)) or listed and (not line.strip() or line[0] in " \t")
+            code = re.match(r"(?:[ \t>]|[-+*] |\d+[.)] )*(`{3,}|~{3,})", line)
+            if code and not (nested and not code[1].startswith(nested)):
+                nested = None if nested else code[1]
+            elif not nested and (listed or not re.match(r" {4}|\t", line)):
+                if "<!--" in line and (comment := long_comment(line, rows[number:])):
+                    line, hidden = line[:comment[0]], comment[1]
+                if report_lint.table_head(line, below) and lines and lines[-1].strip() and "|" not in lines[-1]:
+                    lines.append("")  # 文のすぐ下の表は、Pandocが前の文とつなげて1つの段落にする
+                if line.count("`") % 2 == 0:
+                    line = protect(line, docs)
             if docs:
                 line = re.sub(r"^ {0,3}> ?", "", line)
-                line = re.sub(r"<!--.*?-->|</?[a-zA-Z][\w-]*(?:\s[^>]*)?/?>", "", line)
                 line = re.sub(r"!\[([^\]]*)\](?:\([^)]+\)|\[[^\]]*\])?", r"\1", line)
-                line = INLINE.sub(lambda m: m[3] if m[3] is not None and (
-                    m[4].startswith("#") or not safe_url(m[4])) else m[0], line)
+                line = re.sub(r"`[^`]+`|\\.|" + LINK, lambda m: m[2] if m[2] is not None and (
+                    m[3].startswith("#") or not safe_url(m[3])) else m[0], line)
         lines.append(line)
     if fence:
         raise ValueError("unclosed-fence: コード欄を閉じてください")
@@ -272,7 +360,10 @@ class Report(HTMLParser):
         md = prepare_markdown(source)
         pandoc = shutil.which("pandoc")
         if pandoc:
-            result = subprocess.run([pandoc, "--from=gfm-raw_html", "--to=html5", "--wrap=none",
+            # $5$を数式、[x]をチェック欄、1:100:5を絵文字に変える拡張を外す。知らない拡張を渡すとPandocは止まる。
+            known = subprocess.check_output([pandoc, "--list-extensions=gfm"], encoding="utf-8", timeout=60)
+            off = re.findall(r"\+(emoji|task_lists|tex_math_dollars|tex_math_gfm)\s", known)
+            result = subprocess.run([pandoc, "--from=" + "-".join(["gfm", *off]), "--to=html5", "--wrap=none",
                                      "--no-highlight"], input=md, encoding="utf-8", capture_output=True,
                                     check=True, timeout=60)
             fragment = result.stdout
@@ -627,9 +718,9 @@ def verify_export(prepared, expected, exported):
     text = comparable_doc_text(exported)
 
     def links(urls):
-        return {unquote(url.replace("\\", "")).rstrip("/") for url in urls if url.startswith("https://")}
+        return {unquote(url.replace("\\", "")).rstrip("/") for url in urls if not url.startswith("#")}
 
-    found = links(actual.links) | links(re.findall(r"https://[^\s)>]+", exported))
+    found = links(actual.links) | links(re.findall(r"https?://[^\s)>]+", exported))
     has_tables = any(tag in ("td", "th") for tag, _ in actual.structure)
     if (not text or comparable_doc_text(prepared) != text or not links(expected.links) <= found
             or any(comparable_doc_text(value) not in text for _, value in expected.structure if value)
@@ -774,6 +865,21 @@ def reference_date(text):
     return None
 
 
+def publish(staged, dest):
+    """Create dest from staged. An existing file is never replaced (FileExistsError)."""
+    try:
+        os.link(staged, dest)
+    except OSError:
+        # exFAT、SMB、FUSEはハードリンクを作れない。新規作成に限る複写で代え、途中で失敗したら残さない。
+        output = dest.open("xb")
+        try:
+            with output:
+                output.write(staged.read_bytes())
+        except OSError:
+            dest.unlink()
+            raise
+
+
 class Delivery:
     def __init__(self, path, title):
         self.path, self.work = path, path.parent
@@ -835,7 +941,7 @@ class Delivery:
                 staged = Path(folder) / "output"
                 _core.atomic_write_bytes(staged, data)
                 try:
-                    os.link(staged, dest)
+                    publish(staged, dest)
                 except FileExistsError:
                     continue
             break
@@ -964,4 +1070,5 @@ def main():
 
 if __name__ == "__main__":
     os.umask(0o077)
+    report_lint.utf8_console()
     sys.exit(main())

@@ -21,6 +21,7 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -32,7 +33,7 @@ API = "https://api.openalex.org"
 # OpenAlex の work ID（W と数字だけ）。「Weak …」のような題名と取り違えないよう、形で見分ける
 WORK_ID = re.compile(r"W\d+")
 AUTHOR_ID = re.compile(r"A\d+")
-FIELDS = "id,display_name,publication_year,cited_by_count,doi,best_oa_location"
+FIELDS = "id,display_name,publication_year,cited_by_count,doi,best_oa_location,is_retracted"
 # API の応答の大きさの上限。200本の一覧でも数百 KB に収まる。
 MAX_BYTES = 20_000_000
 # 1回に出す本数の上限。OpenAlex の per-page の上限と同じ。
@@ -70,8 +71,12 @@ def get(path: str, **params) -> dict:
     if params:
         url += "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"User-Agent": _user_agent()})
-    with _OPENER.open(req, timeout=60) as res:
-        body = res.read(MAX_BYTES + 1)
+    try:
+        with _OPENER.open(req, timeout=60) as res:
+            body = res.read(MAX_BYTES + 1)
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise
     if len(body) > MAX_BYTES:
         raise ValueError(f"応答が {MAX_BYTES:,} バイトを超える")
     return json.loads(body)
@@ -151,9 +156,9 @@ def row(w: dict) -> str:
     """1本を1行に。どの値も clean() を通す。"""
     oa = (w.get("best_oa_location") or {}).get("pdf_url") or ""
     wid = (w.get("id") or "").rsplit("/", 1)[-1]
+    title = ("【撤回】" if w.get("is_retracted") else "") + (w.get("display_name") or "")[:120]
     return "\t".join(clean(x) for x in (
-        w.get("publication_year"), w.get("cited_by_count"), wid,
-        (w.get("display_name") or "")[:120], w.get("doi") or "", oa))
+        w.get("publication_year"), w.get("cited_by_count"), wid, title, w.get("doi") or "", oa))
 
 
 def main() -> int:
@@ -203,13 +208,16 @@ def main() -> int:
         shown += hits
     elif cmd in ("refs", "cites"):
         # 応答の ID も次の問い合わせに入るので、形を確かめてから使う
-        wid = (resolve(key).get("id") or "").rsplit("/", 1)[-1]
+        seed = resolve(key)
+        wid = (seed.get("id") or "").rsplit("/", 1)[-1]
         if not WORK_ID.fullmatch(wid):
             raise SystemExit(f"応答の ID の形がおかしい: {clean(wid)}")
         flt = f"cited_by:{wid}" if cmd == "refs" else f"cites:{wid}"
         res = get("/works", filter=flt, sort="cited_by_count:desc",
                   **{"per-page": n}, select=FIELDS)
         print(f"# {cmd} {wid} 全{clean(res['meta']['count'])}本中 上位{len(res['results'])}本")
+        # 題名で引いたときは、別の論文を起点にしていないかをここで確かめる
+        print("# 起点 " + row(seed))
         for w in res["results"]:
             print(row(w))
         shown += res["results"]

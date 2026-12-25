@@ -34,6 +34,8 @@ import tempfile
 import time
 import unicodedata
 import urllib.parse
+from collections import Counter
+from itertools import pairwise
 from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import Callable, Iterator, NamedTuple
@@ -424,7 +426,9 @@ def _normalize_http_origin(value: str) -> str:
             if q and not _TRACKING_PARAM.fullmatch(urllib.parse.unquote_plus(q.partition("=")[0]))]
     # 並びだけが違う同じ問い合わせを同じ鍵にする。同じ名前の複数指定（a=2&a=1）は、並びに意味があるため入れ替えない
     kept.sort(key=lambda q: q.partition("=")[0])
-    return urllib.parse.urlunsplit((scheme, netloc, path.rstrip("/"), "&".join(kept), ""))
+    # 「#!/content/…」のように、# の後ろで別の資料へ切り替えるサイト（ClinicalKey など）だけは、# の後ろも残す
+    fragment = _canon_percent(parts.fragment) if re.match(r"!?/.", parts.fragment) else ""
+    return urllib.parse.urlunsplit((scheme, netloc, path.rstrip("/"), "&".join(kept), fragment))
 
 
 def normalize_origin(value: object) -> str:
@@ -435,7 +439,8 @@ def normalize_origin(value: object) -> str:
     - arXiv（arxiv: 表記・arxiv.org・ar5iv の abs/html/pdf）は `arxiv:<ID>`（版と .pdf は外す）
     - DOI（doi: 表記・doi.org・arXiv の DOI）は `doi:<DOI>`（arXiv の DOI は `arxiv:<ID>`）
     - http(s) の URL は、ホストの小文字化・www.／m. の除去・既定ポートの除去・追跡用パラメータと
-      フラグメントと末尾の「/」の除去。資格情報・ポート 0・空白や引用符・http(s) 以外の危ない書き方は ValueError
+      フラグメント（「#!/…」「#/…」は除く）と末尾の「/」の除去。資格情報・ポート 0・空白や引用符・
+      http(s) 以外の危ない書き方は ValueError
     - それ以外は URL でない自由文として、空白をそろえて casefold する（「Data: 総務省統計局 2023」など）
     """
     if value is None:
@@ -751,7 +756,7 @@ _NEGATION_CUE = re.compile(rf"(?<![A-Za-z])(?:{_NEGATION_EN})(?![A-Za-z])|{_NEGA
 _SENTENCE_BOUNDARY = re.compile(r"[。！？．.!?\n]")
 # 負号と数のあいだに入りうる通貨記号（-$500・-¥1,000）。数の始まりにもなる
 CURRENCY_SIGNS = "$¥￥€£₩"
-_QUOTE_NUMBER_START = re.compile(rf"(?:[{re.escape(CURRENCY_SIGNS)}]\s*)?[.．]?\d")
+_QUOTE_NUMBER_START = re.compile(rf"(?:[{re.escape(CURRENCY_SIGNS)}]\s*)?[.．·]?\d")
 # 改行を含む空白の連なりを、行の切れ目と見なす字（改行・復帰・垂直タブ・改ページ・段落の区切りなど）
 _LINE_BREAK_CHARS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 
@@ -767,13 +772,25 @@ class QuoteCheck(NamedTuple):
     warnings: list[str]
 
 
+# 字の形や文字コード表だけが違い、読む人には同じ字。照合する両方をそろえる
+_SAME_GLYPH = str.maketrans({
+    "‘": "'", "’": "'", "“": '"', "”": '"', "‐": "-", "‑": "-", "−": "-", "－": "-", "―": "—", "～": "〜",
+    "µ": "μ", "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl",
+    "\u00ad": None, "\u200b": None, "\u2060": None, "\ufeff": None})
+
+
+def _same_glyphs(s: str) -> str:
+    """NFC と _SAME_GLYPH でそろえる。空白をはさむ en dash は、after_minus が範囲として扱うため残す。"""
+    return re.sub(r"–(?=\S)", "-", unicodedata.normalize("NFC", s).translate(_SAME_GLYPH))
+
+
 def norm_quote(s: str) -> str:
     """照合用に空白・改行・箇条書きの印をそろえる。文字の意味は変えない。
     数が続く行頭の「- 」は負号かもしれないため残す（#19）。
     先頭で NFC にそろえるのは、仏・独・西・韓の原文が é を「e＋結合アクセント」の分解形で持つことがあり、
     抜き書きの合成形と見た目が同じなのに一致しなくなるため。NFKC にしないのは、全角と半角・
     上付きの数字などを同じにすると、別の文字の引用まで通してしまうため"""
-    s = unicodedata.normalize("NFC", s)
+    s = _same_glyphs(s)
     s = re.sub(r"(?m)^\s*(?:\*|-(?!\s*[.．]?\d))\s+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
@@ -807,7 +824,7 @@ def _norm_with_breaks(s: str, *, bullet_each_line: bool) -> tuple[str, frozenset
     切れ目の判定は _is_structural_break。bullet_each_line が偽なら行頭の記号は先頭だけ、真なら norm_quote と同じく
     各行の頭で消し、消した記号は段落の切れ目として覚える。
     """
-    s = unicodedata.normalize("NFC", s)
+    s = _same_glyphs(s)
     if bullet_each_line:
         s = re.sub("(?m)" + _BULLET_AT_LINE_START, _STRONG_BREAK, s)
     else:
@@ -845,7 +862,8 @@ def after_minus(region: str, at: int) -> bool:
     # ハイフンは空白があっても負号とする（Markdown の「- 5 mg」・#19）
     if head.endswith("–") and spaced:
         return False
-    return not WORD_CHAR.fullmatch(head[-2:-1] or " ")
+    # 「18歳-65歳」のように、単位の付いた数の直後のハイフンは範囲
+    return not (WORD_CHAR.fullmatch(head[-2:-1] or " ") or re.search(r"\d\s?[㐀-鿿]{1,2}.$", head))
 
 
 def inside_number(region: str, at: int) -> bool:
@@ -855,7 +873,7 @@ def inside_number(region: str, at: int) -> bool:
     """
     if at <= 0:
         return False
-    if region[at] in ".．":
+    if region[at] in ".．·":
         # 「.5」という書き写しが「-0.5」「0.5」の小数点から始まるとき、整数部を落として別の数に見せる
         return region[at - 1].isdigit()
     if not region[at].isdigit():
@@ -863,34 +881,60 @@ def inside_number(region: str, at: int) -> bool:
     prev = region[at - 1]
     if prev.isdigit():
         return True
-    return prev in ".,．，" and at >= 2 and region[at - 2].isdigit()
+    return prev in ".,．，·^" and at >= 2 and region[at - 2].isdigit()
+
+
+_LATIN = re.compile(r"[A-Za-zÀ-ÖØ-öø-ɏ]")
+# 後ろだけを写すと意味が逆になる接頭辞。行末で切れた「in- effective」と、離して書いた「non significant」も含む
+_NEGATIVE_PREFIX = re.compile(r"(?<![A-Za-z])(?:non[- ]|(?:anti|contra|un|in|im|ir|dis|mis)-) ?$", re.I)
+
+
+def _starts_inside_word(region: str, at: int) -> bool:
+    """region[at:] が語の途中から始まるか（ineffective の effective、不適応の適応）。前を落とすと意味が逆になりうる。"""
+    if at <= 0:
+        return False
+    if _LATIN.match(region[at]):
+        return bool(_LATIN.match(region[at - 1]) or _NEGATIVE_PREFIX.search(region[max(0, at - 9):at]))
+    return region[at - 1] in "不無非未" and region[max(0, at - 2):at] not in ("有無", "是非") and "㐀" <= region[at] <= "鿿"
+
+
+def _occurrences(piece: str, region: str, pos: int = 0, *, first: bool = True, last: bool = True):
+    """piece が region の pos から後ろに現れる (開始, 終了)。数や語の途中で切れる一致は数えない。
+
+    数で始まる piece は、負号の直後と数の途中を除く（「- 5 mg」の中の「5 mg」・「15 mg」の「5 mg」を通さない）。
+    数で終わる piece は、直後に数が続く所を除く（「125 ms」の「12」・「0.95」の「0」を通さない）。
+    first・last が偽の側は「…」に接する。行末で切れた語を「resid…ual」と写した抜き書きは、続きの所に限って認める。
+    """
+    number = bool(_QUOTE_NUMBER_START.match(piece))
+    at = region.find(piece, pos)
+    while at >= 0:
+        end = at + len(piece)
+        if not (number and (after_minus(region, at) or inside_number(region, at))
+                or _cuts_number_tail(region, end)
+                or _starts_inside_word(region, at) and (first or region[pos:at].strip(" -"))
+                or last and _LATIN.match(region[end - 1]) and _LATIN.match(region[end:end + 1])):
+            yield at, end
+        at = region.find(piece, at + 1)
 
 
 def _match_positions(pieces: list[str], region: str) -> list[tuple[int, int]] | None:
-    """区切りが前の区切りより後ろに順に現れるときの (開始, 終了) の並び。現れなければ None。
-    数で始まる区切りは、負号の直後と数の途中では数えない（「- 5 mg」の中の「5 mg」・「15 mg」の「5 mg」を通さない）。
-    数で終わる区切りは、直後に数が続く所では数えない（「125 ms」の「12」・「0.95」の「0」を通さない）"""
+    """区切りが前の区切りより後ろに順に現れるときの (開始, 終了) の並び。現れなければ None。"""
     found: list[tuple[int, int]] = []
-    pos = 0
-    for piece in pieces:
-        number = bool(_QUOTE_NUMBER_START.match(piece))
-        at = region.find(piece, pos)
-        while at >= 0 and ((number and (after_minus(region, at) or inside_number(region, at)))
-                           or _cuts_number_tail(region, at + len(piece))):
-            at = region.find(piece, at + 1)
-        if at < 0:
+    for n, piece in enumerate(pieces, 1):
+        pos = found[-1][1] if found else 0
+        hit = next(_occurrences(piece, region, pos, first=n == 1, last=n == len(pieces)), None)
+        if hit is None:
             return None
-        found.append((at, at + len(piece)))
-        pos = at + len(piece)
+        found.append(hit)
     return found
 
 
 def _cuts_number_tail(region: str, end: int) -> bool:
-    """region[:end] が数字で終わり、直後に数の続き（数字・「.」「,」と数字）があるか。数の途中で切った一致を見つける。"""
+    """region[:end] が数字で終わり、直後に数の続き（数字・指数の「^」・「.」「,」と数字）があるか。数の途中で切った一致を見つける。"""
     if end <= 0 or end >= len(region) or not region[end - 1].isdigit():
         return False
     after = region[end]
-    return after.isdigit() or (after in ".．,，" and region[end + 1:end + 2].isdigit())
+    return after.isdigit() or after == "^" or (after in ".．,，·" and region[end + 1:end + 2].isdigit())
 
 
 def in_order(pieces: list[str], region: str) -> bool:
@@ -938,6 +982,100 @@ def _omission_crosses_sentence(region: str, breaks: frozenset[int], lo: int, hi:
     return bool(_SENTENCE_BOUNDARY.search(body)) or any(lo <= b < hi for b in breaks)
 
 
+def _is_prose(s: str) -> bool:
+    """表の見出しや数値でなく、文章の1行と見なせる長さか。"""
+    return len(re.findall(r"[^\W\d_]{2,}", s)) >= 4 or sum(map(_is_nonspaced, s)) >= 12
+
+
+def _cells(line: str) -> list[tuple[int, str]]:
+    """2つ以上の空白で分けた欄の (始まりの桁, 文字)。"""
+    return [(m.start(), m.group()) for m in re.finditer(r"\S+(?:\s\S+)*", line)]
+
+
+def _column_views(lines: list[str], start: int, end: int) -> list[str]:
+    """段組の PDF の start〜end 行を、段ごとの文字に分ける。段組でなければ1つのまま。
+
+    pdftotext -layout は左右の段を同じ行に並べる。空白を1つに畳むと左の行末と右の行頭がつながり、
+    原文に無い文が照合を通る。右の段はページの中で同じ桁から始まるので、左右とも文章の行が3行以上そろう桁を
+    段の境とする。境の近くでも、隣が数値だけの欄は表の行と見て切らない。
+    """
+    top = max((i for i in range(start) if "\f" in lines[i]), default=0)
+    bottom = next((i for i in range(end, len(lines)) if "\f" in lines[i]), len(lines))
+    starts = Counter(at for line in lines[max(top, start - 60):min(bottom, end + 60)]
+                     for (_, left), (at, right) in pairwise(_cells(line)) if _is_prose(left) and _is_prose(right))
+    edges: list[int] = []
+    for at, count in starts.most_common():
+        if count >= 3 and all(abs(at - edge) > 8 for edge in edges):
+            edges.append(at)
+    if not edges:
+        return ["\n".join(lines[start - 1:end])]
+    word = re.compile(r"[^\W\d_]{2}")
+    columns: list[list[str]] = [[] for _ in range(len(edges) + 1)]
+    for line in lines[start - 1:end]:
+        # 字下げは右へ、文献の番号は左へ、境から数文字ずれる
+        cuts = [at for (_, left), (at, right) in pairwise(_cells(line)) if any(abs(at - e) <= 6 for e in edges)
+                and (_is_prose(right) or _is_prose(left) and at in edges or word.search(left) and word.search(right))]
+        parts = []
+        for a, b in pairwise([0, *cuts, len(line)]):
+            text = line[a:b].rstrip()
+            head = a + len(text) - len(text.lstrip())
+            parts.append((sum(head >= e - 6 for e in edges), sum(a + len(text) > e + 6 for e in edges), text.strip()))
+        for k, column in enumerate(columns):  # 段をまたぐ見出しや図の説明は、どの段にも入れる
+            column.append(" ".join(text for lo, hi, text in parts if lo <= k <= max(lo, hi)))
+    return ["\n".join(column) for column in columns]
+
+
+_LETTER_HYPHEN = re.compile(r"(?<=[^\W\d_])-\s*(?=[^\W\d_])")
+_MD_LINK = re.compile(r"\[((?:\\.|[^\[\]\\\n])*)\]\([^()\s]*\)")
+_JAPANESE = "[、-ヿ㐀-鿿！-｠]"
+_JAPANESE_GAP = re.compile(rf"(?<={_JAPANESE})\s+|\s+(?={_JAPANESE})")
+
+
+def _loosen(s: str) -> str:
+    """行末で切れた語のハイフンと、Markdown のリンク・太字の記号を外す。字と語は変えない。"""
+    s = _same_glyphs(re.sub("\u00ad\\s*", "", s))
+    s = _MD_LINK.sub(lambda m: re.sub(r"\\(.)", r"\1", m[1]), s).replace("**", "")
+    return _LETTER_HYPHEN.sub("", s)
+
+
+def _join_japanese(s: str) -> str:
+    """_loosen に加え、日本語の字に接する改行と空白を外す。PDF の行末は、文の途中でも改行になる。"""
+    return _JAPANESE_GAP.sub("", _loosen(s))
+
+
+def _show_gaps(s: str) -> str:
+    """2つ以上の空白を、抜き書きに現れない字に替える。段をまたげるのは、空白ごと写した行と「…」だけになる。"""
+    return re.sub(r"[ \t]{2,}(?=\S)", " \x00 ", s)
+
+
+# 抜き書きのすぐ外にあると、切り取りで意味が逆になりうる語と、数の意味を変える記号
+_OUTSIDE_NEGATION = re.compile(
+    r"(?<![A-Za-z])(?:not|never|none|no|neither|nor|without|cannot|unable to|unlikely|insufficient|fail(?:s|ed|ure)? to"
+    r"|lack of|non[- ]?significant(?:ly)?)(?![A-Za-z])|n't(?![A-Za-z])"
+    r"|ない|なかっ|なし|(?<![少も])なく|(?<![まは必])ず(?=[、。，．\s]|に|$)|ません|わけでは|とは言|とはい|否定|禁忌", re.I)
+_OUTSIDE_COMPARATOR = re.compile(r"[<>＜＞≤≥≦≧±≈~〜約]\s*$")
+_OUTSIDE_TAIL = re.compile(r"\s*(?:以上|以下|未満|を?超|[%％‰±]|/\s*[A-Za-zμ]|[-–~〜]\s*\d)")
+_SENTENCE_END = re.compile(r"[。！？．]|[.!?](?=\s|$)")
+
+
+def _outside_warnings(region: str, start: int, end: int, breaks: frozenset[int]) -> list[str]:
+    """region[start:end] と同じ文の、すぐ外にある否定の語、数の直前の比較の記号、直後の単位や範囲の続き。"""
+    rest = region[end:min((b for b in breaks if b >= end), default=None)]
+    before = _SENTENCE_END.split(region[max(0, start - 40):start])[-1]
+    after = "" if _SENTENCE_END.search(region[end - 1:end]) else _SENTENCE_END.split(rest[:30])[0]
+    found = []
+    cue = _OUTSIDE_NEGATION.search(before) or _OUTSIDE_NEGATION.search(after)
+    if cue:
+        found.append(f"抜き書きのすぐ外に否定の語（{cue.group()}）がある。文の全体を写すか、意味が逆でないか原文で確かめる")
+    sign = _OUTSIDE_COMPARATOR.search(before)
+    if sign and _QUOTE_NUMBER_START.match(region, start):
+        found.append(f"数の直前に比較や範囲の記号（{sign.group().strip()}）がある。記号ごと写す")
+    tail = _OUTSIDE_TAIL.match(rest)
+    if tail and region[end - 1].isalnum():
+        found.append(f"直後に単位や範囲の続き（{tail.group().strip()}）がある。続きまで写す")
+    return found
+
+
 def verify_quote_lines(
     lines: list[str],
     suffix: str,
@@ -954,7 +1092,8 @@ def verify_quote_lines(
     - 行の範囲が MAX_QUOTE_LINE_SPAN 行以内
     - 「…」で区切った断片がそれぞれ十分に長い（_fragment_long_enough）
     - 断片のあいだの省略が MAX_OMISSION_CHARS 字以内か、同じ1文の中（文の切れ目を含まない）
-    「…」で省いた部分に否定・逆接の語があれば warnings に書く（失敗にはしない）。
+    「…」で省いた部分に否定・逆接の語があるか、抜き書きのすぐ外に否定の語や比較の記号があれば warnings に書く（失敗にはしない）。
+    まず原文のままの形で照らし、だめなら行末のハイフンと Markdown の記号を外した形で照らす。
     """
     fail = QuoteCheck(False, "", [], 0, 0, [])
     text = q.get("text")
@@ -982,13 +1121,15 @@ def verify_quote_lines(
     # 負号の直後から始まる抜き書きを通さない。数字で始まる項目は「- 」ごと写さないと照合できないが、符号を落とすよりよい
     window = lines[start - 1:end]
     # 行の切れ目の位置も持つ（省略が箇条書き・表・見出しをまたぐかを、あとで見るため）
-    regions = [_norm_with_breaks("\n".join(window), bullet_each_line=False)]
-    if suffix.lower() == ".md":
-        regions.append(_norm_with_breaks("\n".join(window), bullet_each_line=True))
-    # 2段組の PDF は左右の段が1行に混ざり、何行かにまたがる文はそのままでは照合できない
-    # （Yoshida 2008 で起きた）。抜き書きを「…」で区切れば、区切りごとに順に照らす。
-    # 区切りはページにも「…」として残るため、省いたことが読む人に見える。
-    pieces = [norm_quote(p) for p in text.split("…") if norm_quote(p)]
+    kind = suffix.lower()
+    views = _column_views(lines, start, end) if kind == ".txt" else ["\n".join(window)]
+    forms = (str, _loosen) if "…" in text else (str, _loosen, _join_japanese)
+    regions = [(form, *_norm_with_breaks(form(view), bullet_each_line=bullets))
+               for form in forms for view in views for bullets in ((False, True) if kind == ".md" else (False,))]
+    if len(views) > 1:
+        regions.append((_show_gaps, *_norm_with_breaks(_show_gaps("\n".join(window)), bullet_each_line=False)))
+    # 「…」で区切った断片は、順に照らす。区切りはページにも「…」として残るため、省いたことが読む人に見える
+    pieces = [p for p in text.split("…") if norm_quote(p)]
     c0 = max(1, first - context_lines)
     c1 = min(len(lines), last + context_lines)
     context = lines[c0 - 1:c1]
@@ -996,37 +1137,39 @@ def verify_quote_lines(
     # 割って照らすと、原文どおりの写しが「断片が短すぎる」で落ちる
     if "…" in text:
         whole = norm_quote(text)
-        if whole and any(_match_positions([whole], region) is not None for region, _ in regions):
+        if whole and any(_match_positions([whole], region) is not None for _, region, _ in regions):
             return QuoteCheck(True, "", context, c0, c1, [])
-    matched: list[tuple[int, int]] | None = None
-    matched_region = ""
-    matched_breaks: frozenset[int] = frozenset()
-    for region, breaks in regions:
-        matched = _match_positions(pieces, region) if pieces else None
-        if matched is not None:
-            matched_region, matched_breaks = region, breaks
-            break
-    if matched is None:
-        return QuoteCheck(False, "指定の行の前後に抜き書きが見つからない", context, c0, c1, [])
-    warnings: list[str] = []
-    if "…" in text:
-        if strict_omission:
-            for piece in pieces:
-                if not _fragment_long_enough(piece):
-                    return QuoteCheck(False, f"「…」で区切った断片が短すぎる（{piece[:20]}）", context, c0, c1, [])
+    failure = "指定の行の前後に抜き書きが見つからない" + ("。段組の PDF なので、1つの段の中の文だけを写す" if len(views) > 1 else "")
+    for form, region, breaks in regions:
+        parts = [norm_quote(form(p)) for p in pieces]
+        matched = _match_positions(parts, region) if parts and all(parts) else None
+        if matched is None:
+            if parts and all(part in region for part in parts):
+                failure = "抜き書きが数か語の途中で切れているか、「…」の前後の順が原文と違う。前後の字まで写す"
+            continue
+        gaps = [(a_end, b_start) for (_, a_end), (b_start, _) in pairwise(matched)]
+        if strict_omission and "…" in text:
+            short = next((p for p in map(norm_quote, pieces) if not _fragment_long_enough(p)), None)
+            if short is not None:
+                failure = f"「…」で区切った断片が短すぎる（{short[:20]}）"
+                break
             # 隣の断片とのあいだに加え、最初の断片の終わりから最後の断片の始まりまでの全体でも見る。
             # 短い省略を重ねて、文をまたぐ長い省略を通す手を防ぐ
-            spans = [(a_end, b_start) for (_, a_end), (b_start, _) in zip(matched, matched[1:])]
-            if len(matched) > 2:
-                spans.append((matched[0][1], matched[-1][0]))
-            if any(_omission_crosses_sentence(matched_region, matched_breaks, lo, hi) for lo, hi in spans):
-                return QuoteCheck(False, f"「…」で省いた部分が {MAX_OMISSION_CHARS} 字を超え、文をまたいでいる",
-                                  context, c0, c1, [])
-        for (_, prev_end), (next_start, _) in zip(matched, matched[1:]):
-            cue = _NEGATION_CUE.search(matched_region[prev_end:next_start])
-            if cue:
-                warnings.append(f"「…」で省いた部分に否定・逆接の語（{cue.group(0)}）がある。意味が逆でないか原文で確かめる")
-    return QuoteCheck(True, "", context, c0, c1, warnings)
+            if any(_omission_crosses_sentence(region, breaks, lo, hi)
+                   for lo, hi in (*gaps, (matched[0][1], matched[-1][0]))):
+                failure = f"「…」で省いた部分が {MAX_OMISSION_CHARS} 字を超え、文をまたいでいる"
+                continue
+        warnings = [f"「…」で省いた部分に否定・逆接の語（{cue.group(0)}）がある。意味が逆でないか原文で確かめる"
+                    for lo, hi in gaps if (cue := _NEGATION_CUE.search(region[lo:hi]))]
+        if any("\x00" in region[lo:hi] for lo, hi in gaps):
+            warnings.append("「…」が左右の段をまたいでいる。ひと続きの文かを原文で確かめる")
+        if any("\x00" in part for part in parts):
+            warnings.append("左右の段か表の欄をまとめて写している。主張を支える段の文だけを写すと確かめやすい")
+        # 同じ文が何か所かにあるときは、外側に否定の語が無い所を写したと見なす
+        ends = [(matched[0][0], matched[-1][1])] if gaps else _occurrences(parts[0], region)
+        warnings += min((_outside_warnings(region, lo, hi, breaks) for lo, hi in ends), key=len)
+        return QuoteCheck(True, "", context, c0, c1, warnings)
+    return QuoteCheck(False, failure, context, c0, c1, [])
 
 
 def verify_quote_file(

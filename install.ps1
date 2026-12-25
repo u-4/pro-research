@@ -7,6 +7,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Update -and $Uninstall) { throw 'Choose either -Update or -Uninstall.' }
+if ($Update -and ($CodexPlan -or $GeminiPlan -or $ClaudePlan -or $WithClaude -or $AutoUpdate)) {
+    throw 'Use -Update alone. Run without -Update to change plans or automatic updates.'
+}
 if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is required.' }
 
 function Read-Settings($Path) {
@@ -76,9 +79,9 @@ if ($Uninstall) {
     }
     foreach ($key in $targets.Keys) {
         $item = Get-Item -LiteralPath $targets[$key] -Force -ErrorAction SilentlyContinue
-        if ((Test-SkillJunction $item) -and $state.links.$key -eq $item.CreationTimeUtc.Ticks.ToString()) {
+        if ((Test-SkillJunction $item) -and $state.links.$key) {
             [IO.Directory]::Delete($targets[$key])
-        }
+        } elseif ($item) { Write-Warning "Preserved: $($targets[$key])" }
     }
     [IO.File]::Delete($record)
     Write-Output 'Removed managed links and automatic updates. Files and settings retained.'
@@ -113,6 +116,10 @@ if ($header -cnotmatch '(?m)^name: pro-research\r?$' -or $header -cnotmatch '(?m
 }
 Write-Output "pro-research v$($Matches[1])"
 if ($Update) { return }
+$python = 'py', 'python3', 'python' | Where-Object {
+    try { & $_ -c 'import sys; sys.exit(sys.version_info < (3, 10))' *> $null; $LASTEXITCODE -eq 0 } catch { $false }
+} | Select-Object -First 1
+if (!$python) { Write-Warning 'Python 3.10 or later was not found. The skill needs it.' }
 if ($CodexPlan -or $GeminiPlan -or $ClaudePlan) {
     [void][IO.Directory]::CreateDirectory($config)
     $models = Join-Path $config 'models.json'

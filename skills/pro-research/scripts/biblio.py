@@ -18,9 +18,11 @@ import io
 import json
 import os
 import re
+import shlex
 import sys
 import unicodedata
 import urllib.parse
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -54,7 +56,7 @@ DATABASE_PLATFORM_LABELS: dict[str, str] = {
 CINII_PRISMA_SKIP_NOTE = (
     "IMOZURU_CINII_APPID 未設定のため skipped_no_appid（国立情報学研究所の無料アプリケーション ID 登録で有効化）"
 )
-NO_LIMITS_TEXT = "制限なし（発行年・言語・OAフィルタ未適用）"
+NO_LIMITS_TEXT = "発行年・言語・OAの制限なし"
 DEDUP_ALGORITHM_LABEL = "imozuru-dedup-v1 (doi_key + external_id + norm_title_author_year)"
 
 _BIDI_CODEPOINTS = frozenset({
@@ -75,7 +77,16 @@ _REGISTRY_HOSTS = frozenset({
     "chictr.org.cn",
     "isrctn.com",
     "euclinicaltrials.eu",
+    "jrct.mhlw.go.jp",
+    "jrct.niph.go.jp",
+    "rctportal.mhlw.go.jp",
+    "rctportal.niph.go.jp",
+    "center6.umin.ac.jp",
+    "trialsearch.who.int",
 })
+# 0 件だった検索はホストが残らないので、手で記録した method の名前でも登録簿と見分ける
+_CITATION_METHOD = re.compile(r"^(?:author|find)$|\brefs\b|cit(?:e|ing|ation)|\bsimilar\b|引用(?!符)|類似|参考文献", re.I)
+_REGISTRY_METHOD = re.compile(r"\b(?:jRCT|UMIN|ICTRP|ISRCTN|PROSPERO|ClinicalTrials)|試験登録", re.I)
 _SECRET_ENV_NAMES = (
     "IMOZURU_NCBI_API_KEY",
     "IMOZURU_OPENALEX_API_KEY",
@@ -299,7 +310,8 @@ def format_bibtex_entry(record: dict[str, object], citation_key: str) -> str:
         fam = escape_bibtex(au.get("family"))
         giv = escape_bibtex(au.get("given"))
         if fam:
-            author_strs.append(f"{fam}, {giv}" if giv else fam)
+            # 団体名は括る。括らないと、名前の中の and で別の著者に割れる
+            author_strs.append(f"{fam}, {giv}" if giv else ("{" + fam + "}" if " " in fam else fam))
     if author_strs:
         fields.append(("author", " and ".join(author_strs)))
 
@@ -330,6 +342,8 @@ def format_bibtex_entry(record: dict[str, object], citation_key: str) -> str:
         if clean_url:
             fields.append(("url", clean_url))
 
+    if record.get("notices"):
+        fields.append(("note", escape_bibtex("・".join(record["notices"]))))  # type: ignore[arg-type]
     abstract = escape_bibtex(record.get("abstract"))
     if abstract:
         fields.append(("abstract", abstract))
@@ -398,6 +412,8 @@ def format_ris_entry(record: dict[str, object]) -> str:
     if safe_url:
         lines.append(f"UR  - {sanitize_ris_value(safe_url)}")
 
+    if record.get("notices"):
+        lines.append("N1  - " + sanitize_ris_value("・".join(record["notices"])))  # type: ignore[arg-type]
     abstract = sanitize_ris_value(record.get("abstract"))
     if abstract:
         lines.append(f"AB  - {abstract}")
@@ -550,9 +566,38 @@ def export_bibliography(
 # 2. PRISMA-S（16項目）探索記録
 # ---------------------------------------------------------------------------
 
+def _is_citation_search(query: dict[str, object]) -> bool:
+    """参考文献、被引用、類似の論文をたどった記録か。手で残す記録は、method の書き方が決まっていない。"""
+    return (query.get("by") in ("chain.py", "citation_chain.py")
+            or bool(_CITATION_METHOD.search(str(query.get("method") or "").strip())))
+
+
+def _database_of(query: dict[str, object]) -> str | None:
+    """検索記録の学術 DB。pubmed_search.py の検索は手で記録するので、method の書き方が決まっていない。"""
+    method = str(query.get("method") or "").strip().lower()
+    if method.startswith("scholar:"):
+        return method.split(":", 1)[1].strip()
+    if query.get("by") == "pubmed_search.py":
+        return "pubmed"
+    # 「PubMed Similar articles」は引用追跡、「Web検索（PubMed）」は一般の検索。どちらもデータベースの件数に入れない
+    if _is_citation_search(query) or re.match(r"web|google", method) or "site:" in method:
+        return None
+    return "pubmed" if re.search("pubmed|medline", method) else None
+
+
+def _hit_key(hit: object) -> str:
+    """検索記録の候補を重複の照合に使う鍵。url のない候補は数えられないので空にする。"""
+    return _core.normalize_url_key(hit["url"]) if isinstance(hit, dict) and isinstance(hit.get("url"), str) else ""
+
+
+def _found_in(cand: dict[str, object]) -> list[str]:
+    dbs = cand.get("found_in_dbs")
+    return [str(db_id).lower() for db_id in dbs] if isinstance(dbs, list) else []
+
+
 def _format_limits_description(limits: object) -> str:
     if not isinstance(limits, dict):
-        return NO_LIMITS_TEXT
+        return "記録なし"
     parts: list[str] = []
     yf = limits.get("year_from")
     yt = limits.get("year_to")
@@ -563,7 +608,10 @@ def _format_limits_description(limits: object) -> str:
     lang = limits.get("language")
     if isinstance(lang, str) and lang.strip():
         parts.append(f"言語: {sanitize_biblio_text(lang)}")
-    return " / ".join(parts) if parts else NO_LIMITS_TEXT
+    parts = parts or [NO_LIMITS_TEXT]
+    if type(limits.get("limit")) is int:
+        parts.append(f"上位{limits['limit']}件まで取得")
+    return " / ".join(parts)
 
 
 def _classify_failure_bucket(entry: dict[str, object]) -> str:
@@ -631,8 +679,12 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
     queries = _read_topic_jsonl(real_topic, QUERIES_FILE)
     candidates = _read_topic_jsonl(real_topic, CANDIDATES_FILE)
     corpus_rows = corpus.read_corpus_rows(real_topic)
+    if odd := sum(not isinstance(q.get("hits"), list) or not all(map(_hit_key, q["hits"])) for q in queries):
+        print(f"警告：hitsがtitleとurlを持つ候補の一覧になっていない検索の記録が{odd}件あります。その件数は正しく数えられません。"
+              "hitsには、候補ごとのtitleとurlを並べてください", file=sys.stderr)
 
     db_raw_by_id: dict[str, int] = {}
+    logged: Counter[str] = Counter()
     searched_dbs: list[str] = []
     skipped_cinii = False
     strategies: list[dict[str, object]] = []
@@ -644,19 +696,17 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
     online_browsing: list[dict[str, object]] = []
     citation_searches: list[dict[str, object]] = []
 
-    scholar_rows = [q for q in queries if str(q.get("method") or "").startswith("scholar:")]
     for q in queries:
         method = sanitize_biblio_text(q.get("method") or "WebSearch")
-        by = sanitize_biblio_text(q.get("by") or "不明")
         q_text = redact_text_secrets(q.get("query") or "")
         hits = q.get("hits") if isinstance(q.get("hits"), list) else []
         at_val = sanitize_biblio_text(q.get("at"))
         if at_val:
             search_dates.append(at_val)
 
-        if method.startswith("scholar:"):
-            db_id = method.split(":", 1)[1].strip().lower()
-            p_status = str(q.get("provider_status") or "ok")
+        db_id = _database_of(q)
+        if db_id:
+            p_status = str(q.get("provider_status") or "未記録")
             deadends = q.get("deadends") if isinstance(q.get("deadends"), list) else []
             is_skipped = p_status == "skipped_no_appid" or any(
                 "skipped_no_appid" in str(d.get("note") or "")
@@ -668,6 +718,8 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
                 if db_id not in searched_dbs:
                     searched_dbs.append(db_id)
                 db_raw_by_id[db_id] = db_raw_by_id.get(db_id, 0) + len(hits)
+                if method.startswith("scholar:"):
+                    logged[db_id] += len(hits)
 
             req_urls = [
                 _core.redact_logged_url(str(u))
@@ -675,6 +727,8 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
                 if isinstance(u, str) and not _core.is_proxy_host(u)
             ]
             lim_desc = _format_limits_description(q.get("limits"))
+            if re.search(r"\[(?:dp|pdat|edat|crdt|la|sb|pt|language|filter|publication (?:date|type)|date - [a-z]+)\]", q_text, re.I):
+                lim_desc = "検索式に書いた条件 / " + lim_desc
             strategies.append({
                 "round": q.get("round"),
                 "database": db_id,
@@ -684,12 +738,13 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
                 "limits": lim_desc,
                 "searched_at": at_val or None,
                 "raw_hits": len(hits),
+                "total": q.get("total"),
                 "status": "skipped_no_appid" if (db_id == "cinii" and is_skipped) else p_status,
             })
             limits_records.append({"target": f"{db_id} ({q_text})", "limits": lim_desc})
             if isinstance(q.get("limits"), dict) and q["limits"].get("oa_only") is True:  # type: ignore[union-attr]
                 filter_records.append(f"{db_id}: オープンアクセス限定フィルタ適用（--oa-only）")
-        elif by == "chain.py" or method in ("refs", "cites", "author", "find"):
+        elif _is_citation_search(q):
             citation_searches.append({
                 "round": q.get("round"),
                 "mode": method,
@@ -713,26 +768,23 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
                 "hits": len(hits),
                 "hosts": sorted(hit_hosts),
             }
-            if hit_hosts & _REGISTRY_HOSTS:
+            if hit_hosts & _REGISTRY_HOSTS or _REGISTRY_METHOD.search(method):
                 registry_searches.append(entry_summary)
             else:
                 online_browsing.append(entry_summary)
 
-    # queries.jsonl 無しで scholar.py --topic のみ実行された場合も candidates.jsonl から DB 内訳と日時を復元する。
-    if not scholar_rows and candidates:
-        for cand in candidates:
-            seen_at = sanitize_biblio_text(cand.get("first_seen_at"))
-            if seen_at:
-                search_dates.append(seen_at)
-            for db_id in cand.get("found_in_dbs") if isinstance(cand.get("found_in_dbs"), list) else []:
-                db_str = str(db_id).lower()
-                if db_str not in searched_dbs:
-                    searched_dbs.append(db_str)
-                db_raw_by_id[db_str] = db_raw_by_id.get(db_str, 0) + 1
-        limits_records.append({"target": "candidates.jsonl", "limits": NO_LIMITS_TEXT})
+    # --log を付けなかった scholar.py の検索は、candidates.jsonl から DB 内訳と日時を復元する。
+    unlogged = Counter(db_id for cand in candidates for db_id in _found_in(cand)) - logged
+    if unlogged:
+        search_dates += filter(None, (sanitize_biblio_text(cand.get("first_seen_at")) for cand in candidates))
+        for db_id, count in unlogged.items():
+            if db_id not in searched_dbs:
+                searched_dbs.append(db_id)
+            db_raw_by_id[db_id] = db_raw_by_id.get(db_id, 0) + count
+        limits_records.append({"target": "検索記録（--log）の無い候補", "limits": "記録なし"})
 
     if not limits_records:
-        limits_records.append({"target": "全検索", "limits": NO_LIMITS_TEXT})
+        limits_records.append({"target": "全検索", "limits": "記録なし"})
 
     if skipped_cinii:
         print(f"案内: {CINII_PRISMA_SKIP_NOTE}", file=sys.stderr)
@@ -757,20 +809,23 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
 
     for cand in candidates:
         ckeys = _candidate_url_keys(cand)
+        # DOI を持つ候補も、PubMed の検索の記録（URL は PMID だけ）と突き合わせる
+        ext_ids = cand.get("external_ids")
+        if isinstance(ext_ids, dict) and ext_ids.get("pmid"):
+            # 保存した資料とは突き合わせない。PubMed の画面にあるのは抄録で、論文の本文を取得したことにはならない
+            covered_ukeys.add(_core.normalize_url_key(f"https://pubmed.ncbi.nlm.nih.gov/{ext_ids['pmid']}/"))
         covered_ukeys |= ckeys
         unique_units.append({
-            "source_kind": "database",
+            "source_kind": "database" if _found_in(cand) else "non_database",
             "keys": ckeys,
             "name": str(cand.get("expected_source_name") or ""),
         })
 
-    # scholar:* の記録だけがあり candidates.jsonl が未作成のケースにも対応する。
-    if not candidates and scholar_rows:
-        for q in scholar_rows:
+    # candidates.jsonl に入っていない DB 検索（手で記録した PubMed など）は、hits から数える。
+    for q in queries:
+        if _database_of(q) and not (candidates and str(q.get("method")).startswith("scholar:")):
             for h in q.get("hits") if isinstance(q.get("hits"), list) else []:
-                if not isinstance(h, dict) or not isinstance(h.get("url"), str):
-                    continue
-                uk = _core.normalize_url_key(h["url"])
+                uk = _hit_key(h)
                 if uk and uk not in covered_ukeys:
                     alt_keys = {uk}
                     for alt in h.get("also") if isinstance(h.get("also"), list) else []:
@@ -781,22 +836,19 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
                     covered_ukeys |= alt_keys
                     unique_units.append({"source_kind": "database", "keys": alt_keys, "name": ""})
 
-    db_unique_count = len(unique_units)
-    db_raw_total = sum(db_raw_by_id.values())
-    duplicates_removed = db_raw_total - db_unique_count
-
-    non_db_added = 0
     for q in queries:
         if str(q.get("method") or "").startswith("scholar:"):
             continue
         for h in q.get("hits") if isinstance(q.get("hits"), list) else []:
-            if not isinstance(h, dict) or not isinstance(h.get("url"), str):
-                continue
-            uk = _core.normalize_url_key(h["url"])
+            uk = _hit_key(h)
             if uk and uk not in covered_ukeys:
                 covered_ukeys.add(uk)
                 unique_units.append({"source_kind": "non_database", "keys": {uk}, "name": ""})
-                non_db_added += 1
+
+    non_db_added = sum(unit["source_kind"] == "non_database" for unit in unique_units)
+    db_unique_count = len(unique_units) - non_db_added
+    db_raw_total = sum(db_raw_by_id.values())
+    duplicates_removed = db_raw_total - db_unique_count
 
     saved_verified = 0
     fetch_attempted = 0
@@ -832,6 +884,10 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
             bucket = _classify_failure_bucket(matched_rows[-1])
             unretrieved[bucket] += 1
 
+    # 検索の記録を残さずに直接保存した資料。書かないと、保存した資料が無いように読める
+    listed = ({str(unit["name"]) for unit in unique_units} | covered_ukeys) - {""}
+    saved_unlisted = sum(r.get("url_state") == "saved_verified" and not {r["name"], r["url_key"]} & listed for r in corpus_rows)
+
     counts: dict[str, object] = {
         "database_raw_by_db": dict(sorted(db_raw_by_id.items())),
         "database_raw_total": db_raw_total,
@@ -841,6 +897,7 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
         "unique_candidates": len(unique_units),
         "fetch_attempted": fetch_attempted,
         "saved_verified": saved_verified,
+        "saved_unlisted": saved_unlisted,
         "via_breakdown": dict(sorted(via_breakdown.items())),
         "unretrieved_breakdown": unretrieved,
     }
@@ -850,7 +907,8 @@ def build_prisma_report(topic: Path, *, now: str | None = None) -> dict[str, obj
     has_watch = (real_topic / "watch.tsv").is_file() or (real_topic / "watch-premises.jsonl").is_file()
 
     db_entries = [
-        {"id": db_id, "label": DATABASE_PLATFORM_LABELS.get(db_id, db_id), "raw_records": db_raw_by_id.get(db_id, 0)}
+        {"id": db_id, "label": DATABASE_PLATFORM_LABELS.get(db_id, db_id), "raw_records": db_raw_by_id.get(db_id, 0),
+         "failed_searches": sum(s["database"] == db_id and s["status"] == "error" for s in strategies)}
         for db_id in searched_dbs
     ]
     skipped_entries = (
@@ -933,7 +991,8 @@ def _render_prisma_markdown(report: dict[str, object]) -> str:
     ]
     if searched_list:
         for d in searched_list:
-            lines.append(f"- `{d['id']}`: {d['label']} — 生ヒット {d['raw_records']} 件")
+            failed = f"（ほかに {d['failed_searches']} 回は検索に失敗し、件数は不明）" if d["failed_searches"] else ""
+            lines.append(f"- `{d['id']}`: {d['label']} — 生ヒット {d['raw_records']} 件{failed}")
     else:
         lines.append("- 実行された学術DB検索なし")
     for sk in skipped_list:
@@ -963,11 +1022,12 @@ def _render_prisma_markdown(report: dict[str, object]) -> str:
     assert isinstance(strategies, list)
     if strategies:
         for st in strategies:
-            urls_str = ", ".join(f"`{u}`" for u in st["request_urls"]) if st["request_urls"] else "（通信なし）"
+            urls_str = ", ".join(f"`{u}`" for u in st["request_urls"]) if st["request_urls"] else "（記録なし）"
+            total = "不明" if st["total"] is None else f"{st['total']} 件"
             lines.append(
                 f"- [Round {st['round']}] **{st['platform']}** | 日時: `{st['searched_at'] or '未記録'}` | "
                 f"状態: `{st['status']}` | 検索式: `{st['query']}` | 制限: {st['limits']} | "
-                f"ヒット: {st['raw_hits']} 件 | URL: {urls_str}"
+                f"取得: {st['raw_hits']} 件（該当 {total}） | URL: {urls_str}"
             )
     else:
         lines.append("- 記録された学術DB検索式なし")
@@ -992,19 +1052,20 @@ def _render_prisma_markdown(report: dict[str, object]) -> str:
         "",
         "### 15. Total records / 16. Deduplication & Retrieval outcomes",
         f"- 重複除去アルゴリズム: `{DEDUP_ALGORITHM_LABEL}`",
-        f"- ① 学術DB生ヒット合計: **{counts['database_raw_total']}** 件",
-        f"- ② 重複除去数: **{counts['duplicates_removed']}** 件",
-        f"- ③ 学術DBユニーク候補数: **{counts['database_unique_candidates']}** 件（DB外追加ユニーク候補: {counts['non_database_unique_added']} 件 → 総ユニーク候補数: **{counts['unique_candidates']}** 件）",
-        f"- ④ 全文取得試行（fetch_attempted）: **{counts['fetch_attempted']}** 件",
-        f"- ⑤ 検証済み保存数（saved_verified）: **{counts['saved_verified']}** 件（経路内訳: `{json.dumps(counts['via_breakdown'], ensure_ascii=False)}`）",
+        f"- 学術DB生ヒット合計: **{counts['database_raw_total']}** 件",
+        f"- 重複除去数: **{counts['duplicates_removed']}** 件",
+        f"- 学術DBユニーク候補数: **{counts['database_unique_candidates']}** 件（DB外追加ユニーク候補: {counts['non_database_unique_added']} 件 → 総ユニーク候補数: **{counts['unique_candidates']}** 件）",
+        f"- 全文取得試行（fetch_attempted）: **{counts['fetch_attempted']}** 件",
+        f"- 検証済み保存数（saved_verified）: **{counts['saved_verified']}** 件（経路内訳: `{json.dumps(counts['via_breakdown'], ensure_ascii=False)}`）",
     ])
     unret = counts["unretrieved_breakdown"]
     assert isinstance(unret, dict)
     lines.append(
-        f"- ⑥ 未取得・除外内訳: ペイウォール・壁 `{unret['paywall_or_wall']}` 件 / "
+        f"- 未取得・除外内訳: ペイウォール・壁 `{unret['paywall_or_wall']}` 件 / "
         f"404消失 `{unret['not_found_404']}` 件 / 短文・文字化け `{unret['short_or_garbled']}` 件 / "
         f"画像ロック `{unret['image_locked']}` 件 / 未試行 `{unret['not_fetched']}` 件"
     )
+    lines.append(f"- 候補の一覧と結び付かない保存済み資料（saved_unlisted）: **{counts['saved_unlisted']}** 件（上の件数に含まない）")
     return "\n".join(lines) + "\n"
 
 
@@ -1198,7 +1259,7 @@ def build_paywall_queue(
                 f"inbox/{expected_name}.html",
             ],
             "sidecar_meta": f"inbox/{expected_name}.meta.json",
-            "title": sanitize_biblio_text(cand.get("title")),
+            "title": "".join(f"【{n}】" for n in cand.get("notices") or []) + sanitize_biblio_text(cand.get("title")),  # type: ignore[union-attr]
             "venue": sanitize_biblio_text(cand.get("venue")) or None,
             "published": validated_pub or None,
             "doi": doi,
@@ -1265,10 +1326,10 @@ def build_paywall_queue(
         "schema_version": SCHEMA_VERSION,
         "generated_at": generated_at,
         "inbox_dir": INBOX_DIR_NAME,
-        "ingest_command": (
-            f"python3 skills/pro-research/scripts/ingest.py {topic}/sources "
-            f"--inbox {topic}/inbox --move-processed"
-        ),
+        "ingest_command": shlex.join([
+            "python3", "-I", "-B", Path(__file__).resolve().with_name("ingest.py").as_posix(),
+            (real_topic / "sources").as_posix(), "--inbox", inbox_dir.as_posix(), "--move-processed",
+        ]),
         "items": queue_items,
     }
     queue_path = real_topic / PAYWALL_QUEUE_FILE
@@ -1353,7 +1414,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"OK\tprisma\traw={counts['database_raw_total']}\t"  # type: ignore[index]
                     f"dedup={counts['duplicates_removed']}\tunique={counts['unique_candidates']}\t"  # type: ignore[index]
-                    f"saved={counts['saved_verified']}"  # type: ignore[index]
+                    f"saved={counts['saved_verified']}\tunlisted={counts['saved_unlisted']}"  # type: ignore[index]
                 )
             return 0
 

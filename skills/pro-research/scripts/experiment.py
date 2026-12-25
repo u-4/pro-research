@@ -591,6 +591,12 @@ def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
     return builtins.__import__(name, globals, locals, fromlist, level)
 
 
+def plain(value):
+    if type(value).__name__ in ("Decimal", "Fraction", "date", "datetime", "time", "timedelta"):
+        return str(value)
+    raise TypeError("RESULT に使えない型: " + type(value).__name__)
+
+
 def main():
     request = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     rlimits = set_limits(request["cpu_seconds"], request["memory_bytes"], request["file_bytes"])
@@ -603,7 +609,7 @@ def main():
         exec(compile(request["code"], "<experiment>", "exec"), namespace)
         if "RESULT" not in namespace:
             raise ValueError("RESULT が設定されていない")
-        text = json.dumps(namespace["RESULT"], ensure_ascii=True, allow_nan=False, default=str)
+        text = json.dumps(namespace["RESULT"], ensure_ascii=True, allow_nan=False, default=plain)
         if len(text) > MAX_OUTPUT:
             raise ValueError("RESULT が大きすぎる")
         emit({"ok": True, "result": json.loads(text), "rlimits": rlimits})
@@ -667,6 +673,8 @@ class _Capture:
                     return
         except (OSError, ValueError):
             return
+        finally:
+            self._stream.close()
 
     def finish(self) -> bytes:
         self._thread.join(timeout=2)

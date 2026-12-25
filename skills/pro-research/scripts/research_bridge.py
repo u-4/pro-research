@@ -20,6 +20,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _core
+import corpus
 import ingest
 import report_lint
 
@@ -33,15 +34,38 @@ TARGETS = {
     "paywall": ("有料文献", ""),
 }
 ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{1,80}")
-PMID = re.compile(r'pubmed\.ncbi\.nlm\.nih\.gov/(\d+)|(?:pubmed_?id|pmid)["\s:：=]*(\d{4,9})(?!\d)', re.I)
-DOI = re.compile(r"""10\.\d{4,9}/[^\s"'<>\]?#、。）」]+""", re.I)
+PMID_URL = re.compile(r"(?:(?:pubmed\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov/pubmed|pubmed\.gov)/(?:\?term=(?=\d{6}))?|"
+                      r"europepmc\.org/(?:article|abstract)/med/)(\d{1,9})(?!\d)", re.I)
+# "PMID: 1 (trial), 2 and 3" yields every number. Later ones need six digits, so that a year or a page is not an ID,
+# and no unit, so that "126000例" or "250000 IU" is not one either.
+PMID_RUN = re.compile(r"(?:(?:pubmed[ _]?ids?|pm ?ids?)(?![a-z])(?:[\W_]|番号|は|no\b|number|is){0,8}|\bpubmed[ :]{1,2}(?=\d{7}))"
+                      r"(\d{4,9}(?!\d)(?:(?:\s*(?:\([^()\n]{0,60}\)|\[[^\[\]\n]{0,60}\]))?(?:[\s,、;・/*]|and|と|および){1,8}"
+                      r"\d{6,9}(?![\d.]\d|\d|\s?(?:[例人名件年歳]|(?!and\b)[a-z])))*)", re.I)
+DOI = re.compile(r"10\.\d{4,9}/(?:(?![;/](?:10\.\d{4}|pmid)|[.(]pmid)[-+._;()/:a-z0-9])+", re.I)
 
 
 def clean_doi(raw):
-    raw = raw.rstrip(".,;:")
+    raw = raw.rstrip(".,;:(/_")
     while raw.endswith(")") and raw.count(")") > raw.count("("):
-        raw = raw[:-1].rstrip(".,;:")
-    return raw.lower()
+        raw = raw[:-1].rstrip(".,;:(/_")
+    # A publisher URL continues after the DOI: a page of the site, an Oxford article number, a preprint version.
+    raw = re.sub(r"/(?:suppl_file|tables|figures)/.*$|(?:[/.](?:full(?:-text)?|abstract|information|e?pdf|html|meta|ja|en))+$",
+                 "", raw.lower())
+    return re.sub(r"(?<=^10\.1101)(/[\d.]+\d)v\d+$|(?<=^10\.1093)(/[^/]+/[^/]+)/\d+$", r"\1\2", raw)
+
+
+def table_pmids(text):
+    """Numbers under a "PMID" or "PMID/DOI" heading in a Markdown or tab-separated table."""
+    column, found = None, set()
+    for line in text.splitlines():
+        cells = re.split(r"[|\t]", line.strip(" ").removeprefix("|").removesuffix("|"))
+        if not re.search(r"[|\t]", line):
+            column = None
+        elif column is None:
+            column = next((i for i, c in enumerate(cells) if re.fullmatch(r"\D*(?:pubmed[ _]?id|pmid)\D*", c, re.I)), None)
+        elif column < len(cells):
+            found.update(re.findall(r"(?<![A-Za-z\d=])\d{5,9}(?!\d|[例人])", DOI.sub(" ", cells[column])))
+    return found
 
 
 def plain(value):
@@ -49,12 +73,14 @@ def plain(value):
     value = re.sub(r"(?m)^([ \t]*)>[ \t]+(?![\s\d=<>+-])", r"\1", value.replace("![", "["))
     value = re.sub(r"\[([^\]\n]+)\]\(([^\s()]+(?:\([^\s()]*\)[^\s()]*)*)\)", r"\1 \2", value)
     value = re.sub(r"(?m)^[ \t]*(?:[-_*]{3,}|[| :\-]{3,})[ \t]*$", "", value)
-    value = re.sub(r"(?m)^([ \t]*)(?:>[ \t]*(?![\s\d=<>+-]))?(?:#{1,6}[ \t]+|[-+*][ \t]+(?![\d.]))", r"\1", value)
+    value = re.sub(r"(?m)^([ \t]*)(?:>[ \t]*(?![\s\d=<>+-]))?(?:(?:#{1,6}|\*)[ \t]+|[-+][ \t]+(?![\d.]))", r"\1", value)
     value = re.sub(r"`+|\*\*|__|~~", "", value)
     value = re.sub(r"(?<!\w)([_*])([^_*\n]+)\1(?!\w)", r"\2", value)
+    # Alleles such as HLA-B*58:01, and footnote signs. The extension removes paired ASCII asterisks as emphasis.
+    value = value.replace("*", "＊")
     value = re.sub(r"[ \t]*\|[ \t]*", " ", value)
     value = re.sub(r"[ \t]+$", "", value, flags=re.M).strip()
-    if not value or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]|\]\(|\*|__|^#{1,6}\s", value, re.M):
+    if not value or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]|\]\(|__|^#{1,6}\s", value, re.M):
         raise ValueError("空の依頼文、制御文字、残った書式を確認してください")
     return value
 
@@ -62,20 +88,34 @@ def plain(value):
 PRIVATE = {
     "ローカルパス": r"file:/{1,3}|(?:~|/(?:users|tmp|home|private|var|volumes|etc|opt|mnt))[/\\]|(?<![a-z])[a-z]:[/\\]|\\\\[^\s\\]+\\",
     "メールアドレス": r"[\w.+%-]+@[\w.-]+\.[a-z]{2,}",
-    "内部・限定公開の宛先": (r"localhost|127\.\d+\.\d+\.\d+|\[::1\]|\.ts\.net|"
-                    r"[a-z]{2}hp\.jp|(?:drive|docs)\.google\.com|\.local(?:[/:\s]|$)"),
+    "内部・限定公開の宛先": (r"smb://|https?://[^\s/.:\[]+(?:[:/\s]|$)|localhost|127\.\d+\.\d+\.\d+|192\.168\.\d|"
+                    r"\[::1\]|\.ts\.net|[a-z]{2}hp\.jp|(?:drive|docs)\.google\.com|\.local(?:[/:\s]|$)"),
     "国内制度・施設・私的資料": (r"PMDA|電子添文|添付文書|支払基金|国保中央会|審査情報提供事例|薬価|保険算定|"
                         r"保険適用|レセプト|混合診療|医薬品副作用被害救済|Obsidian|"
                         r"DPC|診療報酬|国内(?:の|での)?(?:承認|適応|薬事|保険|上限|用法)|"
                         r"日本(?:の|国内の|での)?(?:承認|適応|薬事|保険|医療保険)|厚労省|厚生労働省|中医協|"
-                        r"薬事承認|当院|当科|自施設|貴院|[^\s、。]{2,}(?:病院|医療センター|クリニック|医院)の"
-                        r"(?:記録|症例|データ|手順|プロトコル|カルテ)"),
-    "患者識別情報": (r"患者\s*(?:ID|番号|氏名|名)|カルテ|診療録|病歴番号|受診番号|"
-                 r"(?:電話|TEL|携帯)(?:番号)?[\s:：]*\d[\d-]{7,}|生年月日"),
-    "共有・署名付きURL": (r"https?://[^\s<>]*[?&](?:usp=sharing|resourcekey=|token=|sig=|signature=|"
-                      r"x-goog-signature=|x-amz-signature=)"),
+                        r"薬事承認|当院|当科|(?<![担該相])当(?:病院|医院|センター|施設|クリニック)|自施設|貴院|"
+                        r"本院[のでには]|(?:私|自分)の(?:勤務先|病院|施設|患者)|勤務先の(?:病院|施設|手順|規定)|"
+                        r"[^\s、。]{2,}(?:病院|医療センター|クリニック|医院)の(?:記録|症例|データ|手順|プロトコル|カルテ)"),
+    # MRN is also a nerve image, a DOB a breath test value, and a birthday a way to allocate patients: those need digits.
+    "患者識別情報": (r"患者\s*(?:ID|番号|氏名|名)|カルテ|診療録|病歴番号|受診番号|診察券|氏名|生年月日|"
+                 r"(?:保険証|被保険者)の?番号|マイナンバー|〒|patient(?:['’]s)?\s*name\b|"
+                 r"(?:患者|症例|patient|case)(?:さん|様|['’]s)?の?\s*(?:ID|番号|No\.?|number)[\s:=]*(?:は|is)?[\s:=]*\d{4}|"
+                 r"\bMRN\b[\s:=]*(?:は|is|no\.?|番号)?[\s:=]*\d|(?:電話|TEL|携帯)(?:番号)?[\s:：]*\d[\d-]{7,}|"
+                 r"(?<![\da-z/.-])(?:0(?:\d-\d{4}|\d{2}-\d{3,4}|\d{3}-\d{2,3})-\d{4}(?![\da-z-])|"
+                 r"0[789]0[\s-]?\d{4}[\s-]?\d{4}(?!\d)|\(0\d{1,3}\)\s?\d{2,4}-\d{4}(?!\d))|\+81[\s-]?\d{1,3}-\d{2,4}-\d{4}|"
+                 r"(?:DOB|date of birth|誕生日)[\s:]*(?:は|is|was)?\s*(?:(?:19|20)\d\d|大正|昭和|平成|令和|"
+                 r"\d{1,2}(?:/\d{1,2}/|\.\d{1,2}\.|-\d{1,2}-)|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s*\d)|"
+                 r"(?:(?:大正|昭和|平成|令和|(?:19|20)\d\d)[\d年/.-]{0,4}\d{1,2}[月/.-]|[mtshr]\d{1,2}[./]\d{1,2}[./])"
+                 r"\d{1,2}日?\s*生(?![存検後着化理活産食体])"),
+    "鍵・パスワード": (r"(?<![a-z0-9])(?:sk-[\w-]{16,}|gh[opsu]_\w{20,}|(?:AKIA|AIza)[\w-]{12,}|eyJ[\w-]+\.[\w-]+)|"
+                r"(?:password|passwd|パスワード|暗証番号|api[\s_-]?key|APIキー|access[\s_-]?token)\s*(?:は|[:=])"),
+    "共有・署名付きURL": (r"https?://[^\s<>]*[?&](?:usp=sharing|(?:[\w-]*(?:token|signature|(?:api|access|resource)[_-]?key)|"
+                      r"sig|key)=)|1drv\.ms|sharepoint\.com|onedrive\.live\.com|dropbox\.com/s|app\.box\.com/s|"
+                      r"photos\.app\.goo\.gl|icloud\.com|notion\.so|notebooklm\.google\.com|g\.co/gemini|"
+                      r"(?:chatgpt\.com|claude\.ai|gemini\.google\.com)/(?:share|c|chat|app|code)/"),
     "質問の省略": report_lint.OMISSION,
-    "商品名": "|".join(map(re.escape, report_lint.BRANDS)),
+    "商品名": "(?<![ァ-ヺー])(?:" + "|".join(map(re.escape, report_lint.BRANDS)) + ")",
 }
 
 
@@ -88,6 +128,8 @@ def check_public(field, raw):
         if match:
             raise ValueError(f"{field}の{match.start()+1}文字目に{category}があります。公開できる条件に直してください")
     for match in re.finditer(r"https?://(\[[^]]+\]|[a-z0-9.-]+)", value, re.I):
+        if _core.is_proxy_host(match[1]):
+            raise ValueError(f"{field}の{match.start(1)+1}文字目に所属機関経由の宛先があります。出版社のURLに直してください")
         try:
             address = ipaddress.ip_address(match[1].strip("[]"))
         except ValueError:
@@ -127,6 +169,8 @@ def requests_for(state, work):
     folder = state / "requests"
     if folder.is_symlink():
         raise ValueError("依頼フォルダを確認してください")
+    # The same Japanese folder name can arrive in either Unicode form on a Mac.
+    inbox = unicodedata.normalize("NFC", str(work / "inbox"))
     for path in sorted(folder.glob("*.json")):
         if not ID.fullmatch(path.stem):
             continue
@@ -135,8 +179,11 @@ def requests_for(state, work):
         except (OSError, ValueError):
             print("破損した依頼を除外しました", file=sys.stderr)
             continue
-        if (r.get("v") == 1 and r.get("id") == path.stem and r.get("topic_slug") == work.name
-                and r.get("inbox_dir") == str(work / "inbox") and r.get("target") in TARGETS):
+        if (r.get("v") == 1 and r.get("id") == path.stem and r.get("target") in TARGETS
+                and unicodedata.normalize("NFC", str(r.get("inbox_dir"))) == inbox):
+            # The extension saves the whole answer before it updates the request, and may stop in between.
+            if r.get("status") == "pending" and (state / "responses" / path.stem / "response.json").is_file():
+                r["status"] = "received"
             yield r
 
 
@@ -148,6 +195,12 @@ def enqueue(args, state, work):
     url = args.target_url or url
     raw = args.prompt_file.read_text(encoding="utf-8-sig") if args.prompt_file else args.prompt
     title, prompt = prepare_prompt(args.title, raw, url)
+    kinds = report_lint.LABEL.findall(title)
+    if gap := report_lint.question_gap(kinds[-1] if kinds else "総合調査", prompt):
+        if kinds:
+            raise ValueError(gap)
+        if args.target in ("openevidence", "expertai"):
+            print("件名に【総合調査】か【本文確認】がないため登録しますが、内容を確かめてください。" + gap, file=sys.stderr)
     if url:
         parts = urlsplit(url)
         if parts.scheme != "https" or not parts.hostname or parts.username or re.search(r"\s", url):
@@ -159,43 +212,60 @@ def enqueue(args, state, work):
     folder = private_dir(private_dir(state) / "requests")
     # Exclusive publication also protects IDs issued concurrently by the extension.
     with _core.topic_lock(work / ".handoff.lock"):
-        with tempfile.TemporaryDirectory(dir=folder) as tmp:
-            staged = Path(tmp) / "request"
-            _core.atomic_write_json(staged, request)
-            os.link(staged, folder / (pid + ".json"))
-        ordered = sorted(requests_for(state, work), key=lambda r: (r["created_at"], r["id"]))
-        entries = []
-        for r in ordered:
-            if r["status"] != "pending":
-                continue
-            try:
-                heading, question = prepare_prompt(r["title"], r["prompt"], r.get("target_url", ""))
-            except ValueError:
-                print("公開条件を満たさない旧依頼を配布用の一覧から除外しました", file=sys.stderr)
-                continue
-            entries.append(f"【{TARGETS[r['target']][0]}】{heading}\n{question}")
-        text = "\n\n".join(entries)
-        _core.atomic_write_text(work / "handoff-prompts.txt", text + "\n")
-    return request
+        # A repeated command must not ask the same question twice.
+        same = None if args.id else next((
+            r for r in requests_for(state, work) if r["status"] == "pending"
+            and all(r.get(k) == request[k] for k in ("target", "target_url", "title", "prompt"))), None)
+        if not same:
+            with tempfile.TemporaryDirectory(dir=folder) as tmp:
+                staged = Path(tmp) / "request"
+                _core.atomic_write_json(staged, request)
+                os.link(staged, folder / (pid + ".json"))
+        write_prompts(state, work)
+    return same or request
+
+
+def write_prompts(state, work):
+    """List the questions that still wait for an answer."""
+    ordered = sorted(requests_for(state, work), key=lambda r: (r["created_at"], r["id"]))
+    entries = []
+    for r in ordered:
+        if r["status"] != "pending":
+            continue
+        try:
+            heading, question = prepare_prompt(r["title"], r["prompt"], r.get("target_url", ""))
+        except ValueError:
+            print("公開条件を満たさない旧依頼を配布用の一覧から除外しました", file=sys.stderr)
+            continue
+        entries.append(f"【{TARGETS[r['target']][0]}】{heading}\n{question}")
+    text = "\n\n".join(entries)
+    _core.atomic_write_text(work / "handoff-prompts.txt", text + "\n")
 
 
 def identifiers(text):
-    text = html.unescape(text)
-    return ({a or b for a, b in PMID.findall(text)},
-            {d for raw in DOI.findall(text) if (d := clean_doi(raw)) and "/" in d and not d.endswith("/")})
+    # A raised note number must not become the last digit of an ID.
+    text = unicodedata.normalize("NFKC", re.sub("[¹²³⁰⁴-⁹]", " ", unquote(html.unescape(text))))
+    return ({*PMID_URL.findall(text), *table_pmids(text),
+             *(n for run in PMID_RUN.findall(text) for n in re.findall(r"\d{4,9}", re.sub(r"\(.*?\)|\[.*?\]", " ", run)))},
+            {d for raw in DOI.findall(text) if "/" in (d := clean_doi(raw))})
 
 
-def known(work, paste_file=None):
+def known(work):
     pmids, dois = set(), set()
-    # Only count already-evaluated sources/ledger/refs, never raw search-log candidates in queries.jsonl.
-    root_evaluated = {"refs.csv", "refs.tsv", "claims-table.md", "handoff-receipts.json"}
-    for folder in (work, work / "sources", work / "ledger"):
+    # Only count evaluated papers, never raw candidates in queries.jsonl or refs.tsv. A saved source
+    # lists many papers nobody has read, so it counts by the URL it came from, not by its text.
+    for row in corpus.load_fetch_log(work)[0]:
+        if row.get("status") == "OK":
+            p, d = identifiers(f"{row.get('url')} {row.get('resolved_url')}")
+            pmids.update(p)
+            dois.update(d)
+    root_evaluated = {"refs.csv", "claims-table.md", "handoff-receipts.json"}
+    for folder in (work, work / "ledger"):
         if not folder.is_dir() or folder.is_symlink():
             continue
         for path in folder.iterdir():
             if (path.is_symlink() or not path.is_file()
                     or (folder == work and path.name not in root_evaluated)
-                    or (paste_file and path == paste_file.resolve())
                     or path.suffix.lower() not in {".csv", ".tsv", ".json", ".jsonl", ".txt", ".md", ".html", ".yaml"}):
                 continue
             raw = path.read_text(encoding="utf-8-sig", errors="replace")
@@ -288,8 +358,10 @@ def receive(args, state, work, requests):
     errors = []
     by_id = {r["id"]: r for r in requests}
     matched = by_id.get(args.prompt_id)
+    if args.prompt_id and not matched:
+        raise ValueError("この案件にその依頼IDはありません。statusで確かめてください")
     if args.paste_file:
-        if args.prompt_id and (not matched or matched["target"] != args.target or matched["status"] == "skipped"):
+        if matched and (matched["target"] != args.target or matched["status"] == "skipped"):
             raise ValueError("依頼ID・宛先・見送り状態を確認してください")
         if not args.target or not args.title:
             raise ValueError("手動の回答には--targetと--titleが必要です")
@@ -313,10 +385,10 @@ def receive(args, state, work, requests):
                 data.setdefault("target", request["target"])
                 data.setdefault("title", request["title"])
                 jobs.append((pid, data, body, ext))
-            except (OSError, ValueError) as error:
+            except Exception as error:  # One malformed answer must not hide the others.
                 errors.append(f"{pid} {error}")
     with _core.topic_lock(work / ".handoff.lock"):
-        before_p, before_d = known(work, args.paste_file)
+        before_p, before_d = known(work)
         path = work / "handoff-receipts.json"
         receipts = read_json(path) if path.exists() else {}
         saved, pmids, dois = [], set(), set()
@@ -334,7 +406,7 @@ def receive(args, state, work, requests):
                     raise ValueError("受領済み依頼への別の回答は保存しません")
             try:
                 item = save(work, pid, data, body, ext)
-            except (OSError, ValueError) as error:
+            except Exception as error:
                 errors.append(f"{pid} {error}")
                 continue
             if request:
@@ -353,6 +425,12 @@ def receive(args, state, work, requests):
                     raise ValueError("保存中に依頼が変更されました。受領状態を確認してください")
                 now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
                 _core.atomic_write_json(original, dict(matched, status="received", received_at=now))
+            if (work / "handoff-prompts.txt").exists():
+                write_prompts(state, work)
+    waiting = [r["id"] for r in requests if r["status"] == "pending" and r["target"] == args.target]
+    if args.paste_file and not matched and waiting:
+        print("どの依頼への回答か指定されていません。該当すれば--prompt-idを付けて再実行してください: "
+              + ", ".join(waiting), file=sys.stderr)
     return dict(ingested_sources=saved, new_pmids=sorted(pmids-before_p),
                 new_dois=sorted(dois-before_d), errors=errors)
 
@@ -381,7 +459,10 @@ def main():
     state = args.state_dir.expanduser()
     if state.is_symlink() or (getattr(args, "prompt_id", None) and not ID.fullmatch(args.prompt_id)):
         parser.error("保存先または依頼IDが不正です")
-    work = private_dir(args.work_dir.expanduser().resolve())
+    work = args.work_dir.expanduser().resolve()
+    if args.command != "enqueue" and not getattr(args, "paste_file", None) and not work.is_dir():
+        parser.error("案件フォルダがありません。パスを確認してください")
+    private_dir(work)
     if args.command == "enqueue":
         result = enqueue(args, state, work)
     else:
@@ -398,6 +479,8 @@ def main():
 
 if __name__ == "__main__":
     os.umask(0o077)
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         sys.exit(main())
     except (OSError, ValueError) as error:

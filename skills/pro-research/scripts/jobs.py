@@ -93,7 +93,7 @@ def _attempt_dir(topic: Path, job_id: str, attempt_id: str, *, create: bool) -> 
         if not path.exists():
             if not create:
                 return None
-            path.mkdir()
+            path.mkdir(exist_ok=True)
         if not path.is_dir():
             if create:
                 raise ValueError(f"フォルダではない: {path.name}")
@@ -389,7 +389,7 @@ def _load_request_arg(value: str) -> dict:
     """--request-json の値を読む。ファイルがあればその中身、無ければ値そのものを JSON として読む。"""
     path = Path(value)
     text = None
-    if len(value) < 4096 and path.is_file():
+    if len(value) < 4096 and not value.lstrip().startswith("{") and path.is_file():
         data = _read_regular_bytes(path, _MAX_SMALL_BYTES)
         if data is None:
             raise ValueError("request のファイルを読めない（大きすぎるか通常ファイルではない）")
@@ -460,6 +460,8 @@ def _run(args: argparse.Namespace) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json
               else f"{args.job_id}/{args.attempt_id}\t{result['meta']['status']}\t{result['meta']['record_count']}件")
         return 0
+    if not args.topic.is_dir():
+        raise ValueError(f"調べもののフォルダが無い: {args.topic}")
     statuses = VALID_STATUSES if args.all else ("committed",)
     attempts = list_committed_attempts(args.topic, job_id=args.job, statuses=statuses)
     if args.json:

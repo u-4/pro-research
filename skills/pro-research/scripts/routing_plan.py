@@ -11,17 +11,17 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Iterator
 
 RUNTIMES = ("agy", "claude", "codex")
 MODES = ("auto", "tiered", "uniform", "manual")
-TIERS = ("deep", "standard", "light", "none")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Plans the settings file may name, highest first. conserveQuota selects the last one.
+PLANS = {"gemini": ("pro_ultra", "plus_free"), "claude": ("max", "pro"), "codex": ("pro", "plus")}
 
+# Used for every value the settings file does not give. Without a known plan the portable table applies.
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "version": 1,
-    "defaultProvider": "gemini",
-    "fallback": ["codex", "claude"],
-    "plans": {"codex": "pro", "claude": "max", "gemini": "pro_ultra"},
+    "plans": {},
     "conserveQuota": False,
     "research": {
         "defaultMode": "tiered",
@@ -31,197 +31,135 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     },
 }
 
-# Reference API rates (USD per 1M tokens) used ONLY when the CLI stream does not emit native costUSD.
-# Reported strictly as "API料金で$X.XX相当の使用量" to represent subscription quota consumption on a common scale.
+# Standard short-context API rates in USD per 1M tokens, copied from the official price pages on 2026-12-24:
+#   platform.claude.com/docs/en/about-claude/pricing
+#   developers.openai.com/api/docs/pricing
+#   aistudio.google.com/docs/pricing
+# Used ONLY when a log carries no native cost, and reported strictly as "API料金で$X.XX相当の使用量".
+# Gemini bills an implicit cache write as ordinary input.
 REFERENCE_RATES_PER_MTOK: dict[str, dict[str, float]] = {
-    "claude-opus-5-5": {"input": 15.0, "cached": 1.50, "cache_write": 18.75, "output": 75.0},
-    "opus": {"input": 15.0, "cached": 1.50, "cache_write": 18.75, "output": 75.0},
-    "claude-sonnet-5-5": {"input": 3.0, "cached": 0.30, "cache_write": 3.75, "output": 15.0},
-    "sonnet": {"input": 3.0, "cached": 0.30, "cache_write": 3.75, "output": 15.0},
-    "haiku": {"input": 0.80, "cached": 0.08, "cache_write": 1.00, "output": 4.0},
-    "gpt-6.3-astra": {"input": 5.0, "cached": 0.50, "cache_write": 5.0, "output": 20.0},
-    "gpt-6.2-sol": {"input": 2.0, "cached": 0.20, "cache_write": 2.0, "output": 8.0},
-    "gpt-6-luna": {"input": 0.40, "cached": 0.04, "cache_write": 0.40, "output": 1.60},
-    "gemini-4-carbon": {"input": 5.0, "cached": 0.50, "cache_write": 5.0, "output": 20.0},
-    "gemini-4-neon": {"input": 2.50, "cached": 0.25, "cache_write": 2.50, "output": 15.0},
-    "gemini-helium": {"input": 0.50, "cached": 0.05, "cache_write": 0.50, "output": 3.0},
-    "gemini-4-hydrogen": {"input": 0.30, "cached": 0.03, "cache_write": 0.30, "output": 1.50},
+    model: dict(zip(("input", "cached", "cache_write", "output"), rates))
+    for model, rates in {
+        "claude-fable-5-2": (8.0, 0.20, 10.0, 40.0),
+        "claude-opus-5-6": (4.0, 0.20, 5.0, 20.0),
+        "claude-opus-5-5": (4.0, 0.20, 5.0, 20.0),
+        "claude-sonnet-5-6": (2.0, 0.10, 2.50, 10.0),
+        "claude-sonnet-5-5": (2.0, 0.10, 2.50, 10.0),
+        "claude-haiku-5-5": (0.10, 0.01, 0.125, 0.50),
+        "gpt-6.3-astra": (8.0, 0.40, 10.0, 40.0),
+        "gpt-6.2-astra": (8.0, 0.40, 10.0, 40.0),
+        "gpt-6.2-sol": (2.0, 0.10, 2.50, 10.0),
+        "gpt-6.1-sol": (2.0, 0.10, 2.50, 10.0),
+        "gpt-6-luna": (0.10, 0.01, 0.125, 0.50),
+        "gemini-4-carbon": (4.0, 0.20, 4.0, 20.0),
+        "gemini-4-neon": (3.0, 0.15, 3.0, 15.0),
+        "gemini-helium": (1.50, 0.075, 1.50, 7.50),
+        "gemini-4-hydrogen": (1.50, 0.075, 1.50, 7.50),
+    }.items()
 }
+# Family names that logs and command lines use instead of a full model ID.
+CURRENT_MODELS = {
+    "fable": "claude-fable-5-2", "opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6", "haiku": "claude-haiku-5-5",
+    "astra": "gpt-6.3-astra", "sol": "gpt-6.2-sol", "luna": "gpt-6-luna",
+    "carbon": "gemini-4-carbon", "neon": "gemini-4-neon", "helium": "gemini-helium", "hydrogen": "gemini-4-hydrogen",
+}
+CLAUDE_ALIASES = ("fable", "opus", "sonnet", "haiku")
+MODEL_NAMES = {
+    "claude-fable-5-2": "Claude Fable 5.2", "claude-opus-5-6": "Claude Opus 5.6", "claude-opus-5-5": "Claude Opus 5.5",
+    "claude-sonnet-5-6": "Claude Sonnet 5.6", "claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-haiku-5-5": "Claude Haiku 5.5",
+    "gpt-6.3-astra": "GPT-6.3 Astra", "gpt-6.2-sol": "GPT-6.2 Sol", "gpt-6-luna": "GPT-6 Luna",
+    "gemini-4-carbon": "Gemini Carbon", "gemini-4-neon": "Gemini Neon", "gemini-helium": "Gemini Helium",
+    "gemini-4-hydrogen": "Gemini Hydrogen",
+    # Aliases the running app resolves by itself.
+    "opus": "Claude Opus", "sonnet": "Claude Sonnet", "haiku": "Claude Haiku",
+    "inherit": "Session Model", "flash": "Gemini Flash", "flash_lite": "Gemini Flash Lite",
+}
+AGY_TOP_EFFORT = {"gemini-4-carbon": "high", "gemini-4-neon": "xhigh", "gemini-helium": "xhigh", "gemini-4-hydrogen": "xhigh"}
+
+
+def effort_title(effort: str | None) -> str:
+    return {"xhigh": "XHigh"}.get(effort or "", (effort or "").title())
+
+
+def claude_alias(model: str) -> str:
+    """The family name the Agent tool accepts. It has no field for a full model ID."""
+    return next((alias for alias in CLAUDE_ALIASES if alias in model.lower()), model)
+
+
+def split_agy(model: str) -> tuple[str, str | None]:
+    """Split 'gemini-4-neon-high' or 'Gemini Neon (High)' into the model family and its effort."""
+    match = re.fullmatch(r"(.+?)(?:[- ]+\(?(low|medium|high|xhigh)\)?)?", model.strip(), re.I)
+    base, effort = (match[1], match[2]) if match else (model, None)
+    known = {name.lower(): slug for slug, name in MODEL_NAMES.items() if slug in AGY_TOP_EFFORT}
+    base = known.get(base.lower(), base.lower() if base.lower() in AGY_TOP_EFFORT else base)
+    return (base, effort.lower() if effort else None) if base in AGY_TOP_EFFORT else (model.strip(), None)
+
+
+def custom_spec(runtime: str, model: str, effort: str | None = None) -> dict[str, Any]:
+    """How to start one model from the CLI and from the runtime's subagent tool, under one consistent label."""
+    model, subagent, kind = model.strip(), "", {"agy": "self", "claude": "general-purpose", "codex": "default"}[runtime]
+    if runtime == "agy":
+        family, named_effort = split_agy(model)
+        effort = effort or named_effort
+        if family in AGY_TOP_EFFORT:
+            # The model picker only lists fixed combinations, so an effort above them uses the highest one.
+            effort = min(effort or "high", AGY_TOP_EFFORT[family], key=EFFORTS.index)
+            model, subagent = f"{family}-{effort}", f"{MODEL_NAMES[family]} ({effort_title(effort)})"
+        name = MODEL_NAMES.get(family, model)
+    else:
+        if runtime == "claude":
+            model = CURRENT_MODELS[model] if model in CLAUDE_ALIASES else model
+            subagent = claude_alias(model)
+        elif not effort:
+            effort = "high"
+        name = MODEL_NAMES.get(model, model)
+    spec = {"cli_model": model, "subagent_type": kind, "subagent_model": subagent or model, "effort": effort,
+            "label": f"{name} {effort_title(effort)}".strip()}
+    return dict(spec, fork_turns="none") if runtime == "codex" else spec
+
 
 RUNTIME_MATRIX: dict[str, dict[str, dict[str, dict[str, Any]]]] = {
-    "agy": {
-        "pro_ultra": {
-            "deep": {
-                "cli_model": "gemini-4-neon-high",
-                "subagent_type": "self",
-                "subagent_model": "Gemini Neon (High)",
-                "effort": "high",
-                "label": "Gemini Neon High",
-            },
-            "standard": {
-                "cli_model": "gemini-helium-medium",
-                "subagent_type": "self",
-                "subagent_model": "Gemini Helium (Medium)",
-                "effort": "medium",
-                "label": "Gemini Helium Medium",
-            },
-            "light": {
-                "cli_model": "gemini-helium-low",
-                "subagent_type": "self",
-                "subagent_model": "Gemini Helium (Low)",
-                "effort": "low",
-                "label": "Gemini Helium Low",
-            },
+    runtime: {plan: {tier: custom_spec(runtime, *choice) for tier, choice in zip(("deep", "standard", "light"), choices)}
+              for plan, choices in plans.items()}
+    for runtime, plans in {
+        "agy": {
+            "pro_ultra": (("gemini-4-neon", "high"), ("gemini-helium", "medium"), ("gemini-helium", "low")),
+            "plus_free": (("gemini-4-hydrogen", "high"), ("gemini-4-hydrogen", "medium"), ("gemini-4-hydrogen", "low")),
         },
-        "plus_free": {
-            "deep": {
-                "cli_model": "gemini-4-hydrogen-high",
-                "subagent_type": "self",
-                "subagent_model": "Gemini Hydrogen (High)",
-                "effort": "high",
-                "label": "Gemini Hydrogen High",
-            },
-            "standard": {
-                "cli_model": "gemini-4-hydrogen-medium",
-                "subagent_type": "self",
-                "subagent_model": "Gemini Hydrogen (Medium)",
-                "effort": "medium",
-                "label": "Gemini Hydrogen Medium",
-            },
-            "light": {
-                "cli_model": "gemini-4-hydrogen-low",
-                "subagent_type": "self",
-                "subagent_model": "Gemini Hydrogen (Low)",
-                "effort": "low",
-                "label": "Gemini Hydrogen Low",
-            },
+        "claude": {
+            "max": (("claude-opus-5-6", "high"), ("claude-sonnet-5-6", "medium"), ("claude-sonnet-5-6", "low")),
+            "pro": (("claude-opus-5-6", "medium"), ("claude-sonnet-5-6", "medium"), ("claude-haiku-5-5",)),
         },
-    },
-    "claude": {
-        "max": {
-            "deep": {
-                "cli_model": "claude-opus-5-5",
-                "subagent_type": "general-purpose",
-                "subagent_model": "opus",
-                "effort": "high",
-                "label": "Claude Opus 5.5 High",
-            },
-            "standard": {
-                "cli_model": "claude-sonnet-5-5",
-                "subagent_type": "general-purpose",
-                "subagent_model": "sonnet",
-                "effort": "medium",
-                "label": "Claude Sonnet 5.5 Medium",
-            },
-            "light": {
-                "cli_model": "claude-sonnet-5-5",
-                "subagent_type": "general-purpose",
-                "subagent_model": "sonnet",
-                "effort": "low",
-                "label": "Claude Sonnet 5.5 Low",
-            },
+        "codex": {
+            "pro": (("gpt-6.3-astra", "high"), ("gpt-6.3-astra", "medium"), ("gpt-6.2-sol", "low")),
+            "plus": (("gpt-6.2-sol", "high"), ("gpt-6.2-sol", "medium"), ("gpt-6-luna", "low")),
         },
-        "pro": {
-            "deep": {
-                "cli_model": "claude-opus-5-5",
-                "subagent_type": "general-purpose",
-                "subagent_model": "opus",
-                "effort": "medium",
-                "label": "Claude Opus 5.5 Medium",
-            },
-            "standard": {
-                "cli_model": "claude-sonnet-5-5",
-                "subagent_type": "general-purpose",
-                "subagent_model": "sonnet",
-                "effort": "medium",
-                "label": "Claude Sonnet 5.5 Medium",
-            },
-            "light": {
-                "cli_model": "haiku",
-                "subagent_type": "general-purpose",
-                "subagent_model": "haiku",
-                "effort": None,
-                "label": "Claude Haiku",
-            },
-        },
-    },
-    "codex": {
-        "pro": {
-            "deep": {
-                "cli_model": "gpt-6.3-astra",
-                "subagent_type": "default",
-                "subagent_model": "gpt-6.3-astra",
-                "effort": "high",
-                "fork_turns": "none",
-                "label": "GPT-6.3 Astra High",
-            },
-            "standard": {
-                "cli_model": "gpt-6.3-astra",
-                "subagent_type": "default",
-                "subagent_model": "gpt-6.3-astra",
-                "effort": "medium",
-                "fork_turns": "none",
-                "label": "GPT-6.3 Astra Medium",
-            },
-            "light": {
-                "cli_model": "gpt-6.2-sol",
-                "subagent_type": "default",
-                "subagent_model": "gpt-6.2-sol",
-                "effort": "low",
-                "fork_turns": "none",
-                "label": "GPT-6.2 Sol Low",
-            },
-        },
-        "plus": {
-            "deep": {
-                "cli_model": "gpt-6.2-sol",
-                "subagent_type": "default",
-                "subagent_model": "gpt-6.2-sol",
-                "effort": "high",
-                "fork_turns": "none",
-                "label": "GPT-6.2 Sol High",
-            },
-            "standard": {
-                "cli_model": "gpt-6.2-sol",
-                "subagent_type": "default",
-                "subagent_model": "gpt-6.2-sol",
-                "effort": "medium",
-                "fork_turns": "none",
-                "label": "GPT-6.2 Sol Medium",
-            },
-            "light": {
-                "cli_model": "gpt-6-luna",
-                "subagent_type": "default",
-                "subagent_model": "gpt-6-luna",
-                "effort": "low",
-                "fork_turns": "none",
-                "label": "GPT-6 Luna Low",
-            },
-        },
-    },
+    }.items()
 }
+for _plan in RUNTIME_MATRIX["claude"].values():
+    # The alias "opus" moves with the Claude Code version and can mean an older model than the session's own.
+    # Leaving the model out keeps a deep subagent on the session model, so an Opus 5.6 session stays on Opus 5.6.
+    _plan["deep"]["subagent_model"] = "inherit"
 
-def portable_spec(model: str, kind: str, effort: str, label: str) -> dict[str, str]:
-    return dict(cli_model=model, subagent_type=kind, subagent_model=model, effort=effort, label=label)
+
+def portable_spec(runtime: str, model: str, effort: str) -> dict[str, Any]:
+    """The same for an alias that the running app resolves, used while the plan is unknown."""
+    return dict(custom_spec(runtime, model, effort), cli_model=model, label=f"{MODEL_NAMES[model]} {effort_title(effort)}")
 
 
 PORTABLE_TIER_TABLE = {
-    "codex": {
-        tier: dict(portable_spec("inherit", "default", effort, f"Codex Session Model ({effort.title()})"),
-                   fork_turns="none")
-        for tier, effort in (("deep", "high"), ("standard", "medium"), ("light", "low"))
-    },
-    "agy": {
-        "deep": portable_spec("inherit", "self", "high", "Antigravity Session Model"),
-        "standard": portable_spec("flash", "self", "medium", "Antigravity Fast Model (flash)"),
-        "light": portable_spec("flash_lite", "self", "low", "Antigravity Light Model (flash_lite)"),
-    },
-    "claude": {
-        "deep": portable_spec("opus", "general-purpose", "high", "Claude Opus"),
-        "standard": portable_spec("sonnet", "general-purpose", "medium", "Claude Sonnet"),
-        "light": portable_spec("haiku", "general-purpose", "low", "Claude Haiku"),
-    },
+    runtime: {tier: portable_spec(runtime, model, effort)
+              for model, (tier, effort) in zip(models, (("deep", "high"), ("standard", "medium"), ("light", "low")))}
+    for runtime, models in {"codex": ("inherit",) * 3, "agy": ("inherit", "flash", "flash_lite"),
+                            "claude": ("opus", "sonnet", "haiku")}.items()
 }
+
+
+def with_effort(runtime: str, spec: dict[str, Any], effort: str | None) -> dict[str, Any]:
+    if not effort:
+        return dict(spec)
+    aliases = {tier["cli_model"] for tier in PORTABLE_TIER_TABLE[runtime].values()}
+    return (portable_spec if spec["cli_model"] in aliases else custom_spec)(runtime, spec["cli_model"], effort)
 
 
 ESCALATION_PATTERNS = re.compile(
@@ -267,36 +205,86 @@ def candidate_model_paths(explicit: str | None = None) -> list[Path]:
     return unique
 
 
+def one_of(*allowed: Any) -> Any:
+    return lambda value: isinstance(value, str) and value in allowed
+
+
+def effort_setting(value: Any) -> bool:
+    """One effort for every runtime, or {"claude": "max", "codex": "high"}."""
+    given = value if isinstance(value, dict) else {"claude": value}
+    return set(given) <= set(PLANS) and all(isinstance(item, str) and item in EFFORTS for item in given.values())
+
+
+RESEARCH_SETTINGS = {
+    "defaultMode": one_of("tiered", "uniform", "manual"),
+    "reviewTier": one_of("deep", "standard"),
+    "escalateDisconfirmingTrack": lambda value: isinstance(value, bool),
+    "geminiWeeklyFloor": lambda value: type(value) in (int, float) and 0 <= value <= 1,
+    "leadEffort": effort_setting,
+    "workerEffort": effort_setting,
+    "reviewEffort": effort_setting,
+}
+
+
+def apply_settings(raw: dict[str, Any], settings: dict[str, Any]) -> None:
+    """Copy the usable values. One that cannot be used is replaced by a safe value and reported in _warnings."""
+    def unusable(key: str, value: Any, instead: str) -> None:
+        settings["_warnings"].append(f"設定`{key}`の値`{json.dumps(value, ensure_ascii=False)}`は使えないため、{instead}")
+
+    def section(name: str) -> dict[str, Any]:
+        value = raw.get(name, {})
+        if not isinstance(value, dict):
+            unusable(name, value, "書かれていないものとして扱います")
+        return value if isinstance(value, dict) else {}
+
+    plans = section("plans")
+    for provider, options in PLANS.items():
+        if provider not in plans:
+            continue
+        plan = plans[provider]
+        known = isinstance(plan, str) and plan in options
+        settings["plans"][provider] = plan if known else "portable"
+        if not known:
+            unusable(f"plans.{provider}", plan, f"契約プラン不明として扱います。使える値は`{'`と`'.join(options)}`です")
+    conserve = raw.get("conserveQuota", False)
+    flags = conserve if isinstance(conserve, dict) else {"claude": conserve}
+    if set(flags) <= set(PLANS) and all(isinstance(flag, bool) for flag in flags.values()):
+        settings["conserveQuota"] = conserve
+    else:
+        settings["conserveQuota"] = True
+        unusable("conserveQuota", conserve, "すべての契約で利用枠を節約します")
+    research = section("research")
+    for key, usable in RESEARCH_SETTINGS.items():
+        if key in research and usable(research[key]):
+            settings["research"][key] = research[key]
+        elif key in research:
+            unusable(f"research.{key}", research[key], "既定の動作にします")
+
+
 def load_shared_settings(explicit: str | None = None) -> tuple[dict[str, Any], str]:
-    merged = json.loads(json.dumps(DEFAULT_SETTINGS))
-    merged["_configured_plans"] = []
-    source = "builtin-default"
+    """Read the first settings file. A file named by the caller is never replaced by another one."""
+    settings = json.loads(json.dumps(DEFAULT_SETTINGS))
+    settings["_warnings"] = []
+    named = [Path(raw).expanduser() for raw in (explicit, os.environ.get("PRO_RESEARCH_MODELS_FILE")) if raw]
     for path in candidate_model_paths(explicit):
+        # The folder name of a synced drive contains the account address.
+        source = re.sub(r"GoogleDrive-[^/\\]+", "GoogleDrive", str(path).replace(str(Path.home()), "~", 1))
         try:
-            if not path.is_file() or path.is_symlink():
+            if path.is_file() and not path.is_symlink():
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+                if not isinstance(raw, dict):
+                    raise ValueError("not a JSON object")
+                apply_settings(raw, settings)
+                return settings, source
+            if path not in named:
                 continue
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(raw, dict):
-            continue
-        if isinstance(raw.get("plans"), dict):
-            for k in ("codex", "claude", "gemini"):
-                if raw["plans"].get(k) in ("pro", "plus", "max", "pro_ultra", "plus_free"):
-                    merged["plans"][k] = raw["plans"][k]
-                    merged["_configured_plans"].append(k)
-        if isinstance(raw.get("conserveQuota"), (bool, dict)):
-            merged["conserveQuota"] = raw["conserveQuota"]
-        if raw.get("defaultProvider") in ("codex", "claude", "gemini"):
-            merged["defaultProvider"] = raw["defaultProvider"]
-        if isinstance(raw.get("research"), dict):
-            for k in ("defaultMode", "reviewTier", "escalateDisconfirmingTrack", "geminiWeeklyFloor"):
-                if k in raw["research"]:
-                    merged["research"][k] = raw["research"][k]
-        home_str = str(Path.home())
-        source = str(path).replace(home_str, "~", 1)
-        break
-    return merged, source
+            reason = "通常のファイルが見つからない"
+        except (OSError, ValueError) as exc:
+            reason = f"`{type(exc).__name__}`で読めない"
+        settings["_warnings"].append(f"設定ファイル`{source}`は{reason}ため使いません")
+        if path in named:
+            break
+    return settings, "builtin-default"
 
 
 def runtime_to_provider(runtime: str) -> str:
@@ -313,56 +301,12 @@ def is_conserving(settings: dict[str, Any], provider: str) -> bool:
 
 
 def effective_plan(settings: dict[str, Any], runtime: str) -> str:
+    """The plan whose model table applies. An unknown plan never counts as the highest one."""
     provider = runtime_to_provider(runtime)
-    plan_options = {"gemini": ("pro_ultra", "plus_free"), "claude": ("max", "pro"), "codex": ("pro", "plus")}[provider]
-    configured = settings.get("plans", {}).get(provider, plan_options[0])
-    if configured not in plan_options:
-        configured = plan_options[0]
-    return plan_options[1] if is_conserving(settings, provider) else configured
-
-
-def custom_spec(runtime: str, model_slug: str, effort: str | None) -> dict[str, Any]:
-    clean = model_slug.strip()
-    eff = effort.strip() if effort else None
-    if runtime == "claude":
-        sub = "opus" if "opus" in clean else "sonnet" if "sonnet" in clean else "haiku" if "haiku" in clean else clean
-        cli = "claude-opus-5-5" if clean == "opus" else "claude-sonnet-5-5" if clean == "sonnet" else clean
-        return {
-            "cli_model": cli,
-            "subagent_type": "general-purpose",
-            "subagent_model": sub,
-            "effort": eff,
-            "label": f"{cli} {eff or ''}".strip(),
-        }
-    if runtime == "codex":
-        return {
-            "cli_model": clean,
-            "subagent_type": "default",
-            "subagent_model": clean,
-            "effort": eff or "high",
-            "fork_turns": "none",
-            "label": f"{clean} {eff or 'high'}",
-        }
-    agy_display_map = {
-        "gemini-4-neon-high": ("Gemini Neon (High)", "high"),
-        "gemini-4-neon-xhigh": ("Gemini Neon (XHigh)", "xhigh"),
-        "gemini-4-neon-medium": ("Gemini Neon (Medium)", "medium"),
-        "gemini-4-neon-low": ("Gemini Neon (Low)", "low"),
-        "gemini-helium-high": ("Gemini Helium (High)", "high"),
-        "gemini-helium-medium": ("Gemini Helium (Medium)", "medium"),
-        "gemini-helium-low": ("Gemini Helium (Low)", "low"),
-        "gemini-4-hydrogen-high": ("Gemini Hydrogen (High)", "high"),
-        "gemini-4-hydrogen-medium": ("Gemini Hydrogen (Medium)", "medium"),
-        "gemini-4-hydrogen-low": ("Gemini Hydrogen (Low)", "low"),
-    }
-    reverse_agy = {v[0]: (k, v[1]) for k, v in agy_display_map.items()}
-    if clean in agy_display_map:
-        disp, default_eff = agy_display_map[clean]
-        return {"cli_model": clean, "subagent_type": "self", "subagent_model": disp, "effort": eff or default_eff, "label": disp}
-    if clean in reverse_agy:
-        cli_m, default_eff = reverse_agy[clean]
-        return {"cli_model": cli_m, "subagent_type": "self", "subagent_model": clean, "effort": eff or default_eff, "label": clean}
-    return {"cli_model": clean, "subagent_type": "self", "subagent_model": clean, "effort": eff, "label": f"{clean} {eff or ''}".strip()}
+    plan = settings.get("plans", {}).get(provider)
+    if plan is not None and plan not in PLANS[provider]:
+        return "portable"
+    return PLANS[provider][-1] if is_conserving(settings, provider) else plan or "portable"
 
 
 def parse_tracks_from_authority_map(path: Path | None, explicit_tracks: list[str]) -> list[dict[str, str]]:
@@ -430,48 +374,45 @@ def build_routing_plan(
     worker_override: tuple[str | None, str | None] = (None, None),
     review_override: tuple[str | None, str | None] = (None, None),
 ) -> dict[str, Any]:
-    research_cfg = settings.get("research", DEFAULT_SETTINGS["research"])
-    resolved_mode = research_cfg.get("defaultMode", "tiered") if mode == "auto" else mode
+    research_cfg = {**DEFAULT_SETTINGS["research"], **settings.get("research", {})}
+    resolved_mode = research_cfg["defaultMode"] if mode == "auto" else mode
     provider = runtime_to_provider(runtime)
-    configured = settings.get("_configured_plans", settings.get("plans", {}))
-    if settings_source == "builtin-default" or (provider not in configured and not is_conserving(settings, provider)):
-        plan_tier = "portable"
-        tier_table = PORTABLE_TIER_TABLE[runtime]
-    else:
-        plan_tier = effective_plan(settings, runtime)
-        tier_table = RUNTIME_MATRIX[runtime][plan_tier]
+    plan_tier = effective_plan(settings, runtime)
+    tier_table = PORTABLE_TIER_TABLE[runtime] if plan_tier == "portable" else RUNTIME_MATRIX[runtime][plan_tier]
+    warnings = list(settings.get("_warnings", []))
 
-    lead_spec = (
-        custom_spec(runtime, lead_override[0], lead_override[1])
-        if lead_override[0]
-        else dict(tier_table["deep"], **({"effort": lead_override[1], "label": f"{tier_table['deep']['cli_model']} {lead_override[1]}"} if lead_override[1] else {}))
-    )
-    worker_spec = (
-        custom_spec(runtime, worker_override[0], worker_override[1])
-        if worker_override[0]
-        else dict(
-            tier_table["standard"],
-            **({"effort": worker_override[1], "label": f"{tier_table['standard']['cli_model']} {worker_override[1]}"} if worker_override[1] else {}),
-        )
-    )
-    review_tier_name = research_cfg.get("reviewTier", "deep")
-    base_review = tier_table["deep"] if review_tier_name == "deep" else worker_spec
-    review_spec = (
-        custom_spec(runtime, review_override[0], review_override[1])
-        if review_override[0]
-        else (lead_spec if review_tier_name == "deep" and not review_override[1] else dict(base_review, **({"effort": review_override[1]} if review_override[1] else {})))
-    )
+    def choose(role: str, title: str, override: tuple[str | None, str | None], default: dict[str, Any]) -> dict[str, Any]:
+        """The command line comes first, then the settings file, then the table."""
+        model, effort = override
+        configured = research_cfg.get(f"{role}Effort")
+        effort = effort or (configured.get(provider) if isinstance(configured, dict) else configured)
+        spec = custom_spec(runtime, model, effort) if model else with_effort(runtime, default, effort)
+        if effort and spec["effort"] != effort:
+            warnings.append(f"{title}の強度`{effort}`は`{spec['cli_model']}`にないため`{spec['effort']}`を使います")
+        return spec
+
+    review_tier_name = research_cfg["reviewTier"]
+    lead_spec = choose("lead", "主担当", lead_override, tier_table["deep"])
+    # One model for everything, except a reviewer that was asked for explicitly.
+    worker_spec = (lead_spec if resolved_mode == "uniform"
+                   else choose("worker", "収集分担", worker_override, tier_table["standard"]))
+    review_spec = choose("review", "独立レビュー", review_override,
+                         lead_spec if review_tier_name == "deep" else worker_spec)
+    if runtime == "claude" and lead_spec["cli_model"] not in CLAUDE_ALIASES:
+        for spec in (lead_spec, worker_spec, review_spec):
+            same = spec["cli_model"] == lead_spec["cli_model"]
+            spec["subagent_model"] = "inherit" if same else claude_alias(spec["cli_model"])
+    if resolved_mode == "uniform" and any(worker_override):
+        warnings.append("`uniform`では全工程を主担当のモデルで行うため、収集分担の個別指定は使いません")
 
     def assign(estimated_tier: str, is_review: bool = False) -> dict[str, Any]:
         if estimated_tier == "none":
             return {"cli_model": "python-stdlib", "subagent_type": "none", "subagent_model": "none", "effort": None, "label": "Python機械検査のみ"}
-        if resolved_mode == "uniform":
-            return lead_spec
         if is_review:
             return review_spec
         return lead_spec if estimated_tier == "deep" else worker_spec
 
-    escalate = bool(research_cfg.get("escalateDisconfirmingTrack", True))
+    escalate = research_cfg["escalateDisconfirmingTrack"]
     stages: list[dict[str, Any]] = [
         {
             "id": "stage0_1_design",
@@ -549,7 +490,11 @@ def build_routing_plan(
     dispatch_guide = {
         "agy": ("invoke_subagentでは必ず組込のTypeName='self'または読取専用の'research'を使い、4倍消費のカスタム型は使わない。"
                 "Model欄にsubagent_modelの文字列を渡す。subagent_modelが'inherit'のときはModel欄を省略または'inherit'にする。"),
-        "claude": ("会話内のAgent道具ではmodel欄に短縮系統名である'opus'または'sonnet'を渡し、CLI直接起動では--modelにcli_modelと--effortを渡す。"
+        "claude": ("会話内のAgent道具では、subagent_modelが'inherit'の担当はmodel欄を省き、会話のモデルを引き継ぐ。"
+                   "それ以外はsubagent_modelの短縮名を渡し、effort欄があればeffortも渡す。"
+                   "短縮名が指す版はClaude Codeの版で変わるため、会話と同じ系統には短縮名を渡さない。"
+                   "会話が主担当と違う系統で動いているときだけ、'inherit'の担当に'opus'などの短縮名を渡す。"
+                   "CLI直接起動では--modelにcli_model、--effortにeffortを渡す。"
                    "claude.aiなどでAgentツールがない場合は、各担当の検索上限を守り、分担表の論点を順に調べる。"),
         "codex": ("spawn_agentではmodelにsubagent_model、reasoning_effortにeffort、fork_turnsに'none'を渡す。"
                   "subagent_modelが'inherit'のときはspawn_agentのmodel引数を省略して現在の会話モデルを継承し、"
@@ -564,7 +509,8 @@ def build_routing_plan(
         "requested_mode": mode,
         "resolved_mode": resolved_mode,
         "settings_source": settings_source,
-        "gemini_weekly_floor": float(research_cfg.get("geminiWeeklyFloor", 0.20)),
+        "warnings": warnings,
+        "gemini_weekly_floor": float(research_cfg["geminiWeeklyFloor"]),
         "lead": lead_spec,
         "worker": worker_spec,
         "reviewer": review_spec,
@@ -587,10 +533,11 @@ def render_routing_markdown(plan: dict[str, Any]) -> str:
         f"- 参照設定：{plan['settings_source']}",
         f"- 選択方式：{mode_ja}",
         f"- 主担当モデル：{plan['lead']['label']}",
-        f"- 収集分担モデル：{plan['lead']['label'] if plan['resolved_mode'] == 'uniform' else plan['worker']['label']}",
+        f"- 収集分担モデル：{plan['worker']['label']}",
         f"- 独立レビュー担当：{plan['reviewer']['label']}",
         f"- 呼び出し規約：{plan['dispatch_guide']}",
         f"- 分担品質規則：{plan['worker_golden_rule']}",
+        *(f"- 注意：{warning}" for warning in plan["warnings"]),
         "",
         "| 工程 | 内容 | 推定必要能力 | 割当モデルと強度 | 選定理由 |",
         "|---|---|---|---|---|",
@@ -598,7 +545,8 @@ def render_routing_markdown(plan: dict[str, Any]) -> str:
     tier_ja = {"deep": "上位判断・deep", "standard": "中位収集・standard", "light": "軽量定型・light", "none": "AI不使用"}
     for st in plan["stages"]:
         t_label = tier_ja.get(st["estimated_tier"], st["estimated_tier"])
-        lines.append(f"| {st['stage']} | {st['title']} | {t_label} | {st['assigned']['label']} | {st['reason']} |")
+        cells = (st["stage"], st["title"], t_label, st["assigned"]["label"], st["reason"])
+        lines.append("| " + " | ".join(re.sub(r"(?<!\\)\|", r"\\|", cell) for cell in cells) + " |")
     lines.append("")
     return "\n".join(lines)
 
@@ -606,7 +554,7 @@ def render_routing_markdown(plan: dict[str, Any]) -> str:
 def parse_agy_usage_json(raw_text: str) -> dict[str, Any]:
     data = json.loads(raw_text)
     out: dict[str, Any] = {}
-    for g in data.get("command", {}).get("data", {}).get("groups", []) or []:
+    for g in ((data.get("command") or {}).get("data") or {}).get("groups") or []:
         for b in g.get("buckets", []) or []:
             bid = b.get("id")
             if bid in ("gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"):
@@ -617,304 +565,255 @@ def parse_agy_usage_json(raw_text: str) -> dict[str, Any]:
     return out
 
 
-def normalize_rate_key(model_name: str) -> str:
+def identity(model: str, effort: str | None = None) -> tuple[str, str | None]:
+    """Family and effort behind a model name from a plan, a dispatch or a log."""
+    low = (model or "").lower()
+    logged = re.search(r"(?:@(\w+)|[- (](low|medium|high|xhigh)\)?)$", low)
+    family = next((name for name in CURRENT_MODELS if re.search(rf"(?<![a-z]){name}(?![a-z])", low)), low.partition("@")[0])
+    return family, (logged[1] or logged[2]) if logged else effort
+
+
+def normalize_rate_key(model_name: str) -> str | None:
+    """The price row for a model name in a log, or None when its price is not known."""
     low = (model_name or "").lower()
-    for key in REFERENCE_RATES_PER_MTOK:
-        if low == key or low.startswith(key):
-            return key
-    if "opus" in low:
-        return "claude-opus-5-5"
-    if "sonnet" in low:
-        return "claude-sonnet-5-5"
-    if "haiku" in low:
-        return "haiku"
-    if "astra" in low:
-        return "gpt-6.3-astra"
-    if "sol" in low:
-        return "gpt-6.2-sol"
-    if "neon" in low:
-        return "gemini-4-neon"
-    if "helium" in low:
-        return "gemini-helium"
-    if "hydrogen" in low:
-        return "gemini-4-hydrogen"
-    if "carbon" in low:
-        return "gemini-4-carbon"
-    return "gpt-6.3-astra"
+    listed = [key for key in REFERENCE_RATES_PER_MTOK if low.startswith(key)]
+    return max(listed, key=len) if listed else CURRENT_MODELS.get(identity(low)[0])
 
 
-def estimate_usd(model_name: str, uncached_in: int, cached_in: int, cache_write: int, out_tok: int) -> float:
-    rates = REFERENCE_RATES_PER_MTOK[normalize_rate_key(model_name)]
+def estimate_usd(model_name: str, uncached_in: int, cached_in: int, cache_write: int, out_tok: int,
+                 cache_write_1h: int = 0) -> float | None:
+    """cache_write_1h is the part of cache_write that is kept for an hour, which costs twice the input rate."""
+    if not (key := normalize_rate_key(model_name)):
+        return None
+    rates = REFERENCE_RATES_PER_MTOK[key]
     return (
         uncached_in * rates["input"]
         + cached_in * rates["cached"]
-        + cache_write * rates["cache_write"]
+        + (cache_write - cache_write_1h) * rates["cache_write"]
+        + cache_write_1h * rates["input"] * 2
         + out_tok * rates["output"]
     ) / 1_000_000.0
 
 
-def add_bucket(buckets: dict[str, dict[str, Any]], key: str) -> dict[str, Any]:
-    if key not in buckets:
-        buckets[key] = {
-            "turns": 0,
-            "uncached_input_tokens": 0,
-            "cached_input_tokens": 0,
-            "cache_write_tokens": 0,
-            "output_tokens": 0,
-            "reasoning_output_tokens": 0,
-            "total_tokens": 0,
-            "native_cost_usd": None,
-        }
-    return buckets[key]
+def events(path: Path, *containing: str) -> Iterator[tuple[dict[str, Any], str]]:
+    """Every JSON object of a log with its raw line. A damaged or cut line is skipped."""
+    with path.open(encoding="utf-8", errors="ignore") as stream:
+        for line in stream:
+            if line.lstrip().startswith("{") and (not containing or any(part in line for part in containing)):
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                yield event, line
+
+
+USAGE_FIELDS = ("uncached_input_tokens", "cached_input_tokens", "cache_write_tokens", "cache_write_1h_tokens",
+                "output_tokens", "reasoning_output_tokens")
+
+
+def add_usage(buckets: dict[str, dict[str, Any]], key: str, turns: int, *amounts: Any, cost: Any = None) -> None:
+    """Add amounts in the order of USAGE_FIELDS. The one-hour cache writes are already part of the cache writes."""
+    row = buckets.setdefault(key, {**dict.fromkeys(("turns", *USAGE_FIELDS, "total_tokens"), 0), "native_cost_usd": None})
+    values = dict(zip(USAGE_FIELDS, (int(amount or 0) for amount in amounts)))
+    for field, value in values.items():
+        row[field] += value
+        if field in ("uncached_input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens"):
+            row["total_tokens"] += value
+    row["turns"] += turns
+    if isinstance(cost, (int, float)):
+        row["native_cost_usd"] = (row["native_cost_usd"] or 0.0) + cost
 
 
 def parse_claude_stream(paths: list[Path]) -> dict[str, Any]:
+    """Read `claude -p --output-format stream-json` output, or a saved session together with its subagent files."""
     buckets: dict[str, dict[str, Any]] = {}
-    subagent_models: list[str] = []
-    total_native_usd = 0.0
-    has_native_usd = False
-    duration_ms = 0
-    for p in paths:
-        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            if ev.get("type") == "assistant":
-                msg = ev.get("message") or {}
-                for block in msg.get("content") or []:
+    dispatches: dict[Any, str] = {}
+    messages: dict[Any, tuple[str, dict[str, Any]]] = {}
+    results: dict[Any, dict[str, Any]] = {}
+    warnings: list[str] = []
+    summaries: set[Any] = set()
+    session_model, session_effort, native_usd, duration_ms = None, None, None, 0
+    files = [path for log in paths for path in (log, *sorted((log.with_suffix("") / "subagents").rglob("*.jsonl")))]
+    for path in dict.fromkeys(files):
+        logged: dict[Any, tuple[str, dict[str, Any]]] = {}
+        compacted: set[Any] = set()
+        streamed = summed = False
+        for event, _ in events(path):
+            message = event.get("message") or {}
+            if event.get("type") == "system" and event.get("subtype") == "init":
+                streamed, session_model = True, session_model or event.get("model")
+            elif event.get("type") == "assistant":
+                model = str(message.get("model") or "")
+                if message.get("usage") and model and not model.startswith("<"):
+                    session_model = session_model or model
+                    if path in paths:
+                        session_effort = session_effort or event.get("effort")
+                    # A saved session repeats the usage of one message on the line of each content block.
+                    logged[message.get("id") or (path, len(logged))] = (model, message["usage"])
+                for block in message.get("content") or []:
                     if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") in ("Agent", "Task"):
-                        inp = block.get("input") or {}
-                        subagent_models.append(str(inp.get("model") or "inherit"))
-            if ev.get("type") == "result":
-                if isinstance(ev.get("duration_ms"), (int, float)):
-                    duration_ms += int(ev["duration_ms"])
-                if isinstance(ev.get("total_cost_usd"), (int, float)):
-                    total_native_usd += float(ev["total_cost_usd"])
-                    has_native_usd = True
-                model_usage = ev.get("modelUsage")
-                if isinstance(model_usage, dict) and model_usage:
-                    for m_name, usage in model_usage.items():
-                        if not isinstance(usage, dict):
-                            continue
-                        b = add_bucket(buckets, m_name)
-                        b["turns"] += 1
-                        uncached = int(usage.get("inputTokens") or 0)
-                        cached = int(usage.get("cacheReadInputTokens") or 0)
-                        cwrite = int(usage.get("cacheCreationInputTokens") or 0)
-                        out_t = int(usage.get("outputTokens") or 0)
-                        think_t = int(usage.get("thinkingTokens") or 0)
-                        b["uncached_input_tokens"] += uncached
-                        b["cached_input_tokens"] += cached
-                        b["cache_write_tokens"] += cwrite
-                        b["output_tokens"] += out_t
-                        b["reasoning_output_tokens"] += think_t
-                        b["total_tokens"] += uncached + cached + cwrite + out_t
-                        if isinstance(usage.get("costUSD"), (int, float)):
-                            b["native_cost_usd"] = (b["native_cost_usd"] or 0.0) + float(usage["costUSD"])
-                elif isinstance(ev.get("usage"), dict):
-                    u = ev["usage"]
-                    b = add_bucket(buckets, str(ev.get("model") or "claude"))
-                    b["turns"] += 1
-                    uncached = int(u.get("input_tokens") or 0)
-                    cached = int(u.get("cache_read_input_tokens") or 0)
-                    cwrite = int(u.get("cache_creation_input_tokens") or 0)
-                    out_t = int(u.get("output_tokens") or 0)
-                    b["uncached_input_tokens"] += uncached
-                    b["cached_input_tokens"] += cached
-                    b["cache_write_tokens"] += cwrite
-                    b["output_tokens"] += out_t
-                    b["total_tokens"] += uncached + cached + cwrite + out_t
+                        dispatches[block.get("id") or (path, len(dispatches))] = str((block.get("input") or {}).get("model") or "inherit")
+            elif event.get("subtype") == "compact_boundary":
+                compacted.add(event.get("uuid") or (path, len(compacted)))
+            elif event.get("type") == "result":
+                duration_ms += int(event.get("duration_ms") or 0)
+                summed = summed or bool(event.get("modelUsage"))
+                # Each result carries the running total of its session, also after a resume. Only the largest one counts.
+                key = event.get("session_id") or path
+                if (event.get("total_cost_usd") or 0) >= (results.get(key, {}).get("total_cost_usd") or 0):
+                    results[key] = event
+        if not summed:
+            messages.update(logged)
+            summaries |= compacted
+            if streamed and logged:
+                warnings.append(f"`{path.name}`には集計の行がないため、出力トークンは実際より少なく出ます")
+    if summaries:  # The request that writes a summary leaves no usage in a saved session.
+        warnings.append(f"会話の要約{len(summaries)}回分の使用量は記録にないため、実際より少なく出ます")
+    for event in results.values():
+        if isinstance(event.get("total_cost_usd"), (int, float)):
+            native_usd = (native_usd or 0.0) + event["total_cost_usd"]
+        for model, usage in (event.get("modelUsage") or {}).items():
+            add_usage(buckets, model, 1, usage.get("inputTokens"), usage.get("cacheReadInputTokens"),
+                      usage.get("cacheCreationInputTokens"), 0, usage.get("outputTokens"),
+                      usage.get("thinkingTokens"), cost=usage.get("costUSD"))
+    # The tokens of the advisor stand only in the iterations of the reply that asked for the advice.
+    advice = [(step["model"], step) for _, usage in messages.values() for step in usage.get("iterations") or []
+              if step.get("type") == "advisor_message" and step.get("model")]
+    for model, usage in [*messages.values(), *advice]:
+        add_usage(buckets, model, 1, usage.get("input_tokens"), usage.get("cache_read_input_tokens"),
+                  usage.get("cache_creation_input_tokens"), (usage.get("cache_creation") or {}).get("ephemeral_1h_input_tokens"),
+                  usage.get("output_tokens"), (usage.get("output_tokens_details") or {}).get("thinking_tokens"))
     return {
         "buckets": buckets,
-        "subagent_dispatches": subagent_models,
-        "native_total_cost_usd": round(total_native_usd, 4) if has_native_usd else None,
+        "session_model": session_model,
+        "session_effort": session_effort,
+        "subagent_dispatches": list(dispatches.values()),
+        "warnings": warnings,
+        # The cost of a finished run says nothing about a second log that has none.
+        "native_total_cost_usd": round(native_usd, 4) if native_usd is not None and not messages else None,
         "duration_seconds": round(duration_ms / 1000.0, 1) if duration_ms else None,
     }
 
 
+def codex_rollout_files(paths: list[Path], sessions_dir: Path | None) -> list[Path]:
+    """The given logs plus every saved session that belongs to the same thread or was started from it."""
+    def header(path: Path) -> tuple[set[str], str]:
+        try:
+            meta = next((event.get("payload") or {} for event, _ in events(path)), {})
+        except OSError:
+            return set(), ""
+        source = meta.get("source")
+        spawn = source.get("subagent") if isinstance(source, dict) else None
+        spawn = spawn.get("thread_spawn") if isinstance(spawn, dict) else None
+        parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+        return {str(value) for value in (meta.get("id"), meta.get("session_id"), parent) if value}, str(meta.get("id") or "")
+
+    threads: set[str] = set()
+    for path in paths:
+        for event, _ in events(path):
+            if event.get("type") in ("thread.started", "session_meta"):
+                payload = event.get("payload") or {}
+                threads |= {str(value) for value in (event.get("thread_id"), payload.get("id"), payload.get("session_id")) if value}
+    files = list(dict.fromkeys(path.resolve() for path in paths))
+    if not threads or not sessions_dir or not sessions_dir.is_dir():
+        return files
+    others = {path: header(path) for path in sorted(sessions_dir.resolve().rglob("*.jsonl")) if path not in files}
+    while found := [path for path, (related, _) in others.items() if related & threads]:
+        for path in found:
+            threads.add(others.pop(path)[1])
+            files.append(path)
+    return files
+
+
 def parse_codex_rollouts(paths: list[Path], sessions_dir: Path | None = None) -> dict[str, Any]:
-    rollout_files: list[Path] = []
-    thread_ids: set[str] = set()
     buckets: dict[str, dict[str, Any]] = {}
-    subagent_dispatches: list[str] = []
-
-    for p in paths:
-        if p.is_file():
-            rollout_files.append(p)
-            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]:
-                if not line.strip().startswith("{"):
-                    continue
+    dispatches: list[str] = []
+    session_model = None
+    files = codex_rollout_files(paths, sessions_dir)
+    for path in files:
+        model, effort, turns, counted, child, continued = "unknown", "unknown", 0, None, False, False
+        for event, _ in events(path):
+            payload = event.get("payload") or {}
+            kind = payload.get("type") if event.get("type") in ("event_msg", "response_item") else event.get("type")
+            if kind == "session_meta":
+                child = child or isinstance(payload.get("source"), dict)
+            elif kind == "compacted" and counted is None:
+                continued = True
+            elif kind == "turn_context":
+                turns += 1
+                model = str(payload.get("model") or model)
+                effort = str(payload.get("effort") or payload.get("reasoning_effort") or effort)
+                session_model = session_model or (None if child else f"{model}@{effort}")
+            elif kind == "function_call" and "spawn_agent" in str(payload.get("name")):
                 try:
-                    ev = json.loads(line)
+                    given = json.loads(payload.get("arguments") or "{}")
                 except ValueError:
-                    continue
-                if ev.get("type") == "thread.started" and ev.get("thread_id"):
-                    thread_ids.add(str(ev["thread_id"]))
-                if ev.get("type") == "session_meta":
-                    pl = ev.get("payload") or {}
-                    for k in ("id", "session_id"):
-                        if pl.get(k):
-                            thread_ids.add(str(pl[k]))
-
-    if sessions_dir and sessions_dir.is_dir() and thread_ids:
-        all_candidates = sorted(sessions_dir.rglob("*.jsonl"))
-        added = True
-        while added:
-            added = False
-            for candidate in all_candidates:
-                if candidate in rollout_files:
-                    continue
-                try:
-                    first_line = candidate.open(encoding="utf-8", errors="ignore").readline()
-                    meta = json.loads(first_line) if first_line.strip().startswith("{") else {}
-                except (OSError, ValueError):
-                    continue
-                pl = meta.get("payload") or {}
-                cid = str(pl.get("id") or "")
-                sid = str(pl.get("session_id") or "")
-                src = pl.get("source")
-                parent_tid = ""
-                if isinstance(src, dict):
-                    sub = src.get("subagent") or {}
-                    if isinstance(sub, dict):
-                        ts = sub.get("thread_spawn") or {}
-                        if isinstance(ts, dict):
-                            parent_tid = str(ts.get("parent_thread_id") or "")
-                if cid in thread_ids or sid in thread_ids or (parent_tid and parent_tid in thread_ids):
-                    rollout_files.append(candidate)
-                    if cid and cid not in thread_ids:
-                        thread_ids.add(cid)
-                    added = True
-
-    seen_files: set[str] = set()
-    for rf in rollout_files:
-        rkey = str(rf.resolve())
-        if rkey in seen_files:
-            continue
-        seen_files.add(rkey)
-        lines = rf.read_text(encoding="utf-8", errors="ignore").splitlines()
-        is_rollout = any('"session_meta"' in ln or '"turn_context"' in ln for ln in lines[:30])
-        if is_rollout:
-            current_model = "gpt-6.3-astra"
-            current_effort = "unknown"
-            last_total: dict[str, int] | None = None
-            turns = 0
-            for ln in lines:
-                if not ln.strip().startswith("{"):
-                    continue
-                try:
-                    ev = json.loads(ln)
-                except ValueError:
-                    continue
-                t = ev.get("type")
-                pl = ev.get("payload") or {}
-                if t == "turn_context":
-                    turns += 1
-                    current_model = str(pl.get("model") or current_model)
-                    current_effort = str(pl.get("effort") or pl.get("reasoning_effort") or current_effort)
-                elif t == "response_item" and pl.get("type") == "function_call":
-                    fname = str(pl.get("name") or "")
-                    if "spawn_agent" in fname:
-                        try:
-                            fargs = json.loads(pl.get("arguments") or "{}")
-                        except ValueError:
-                            fargs = {}
-                        subagent_dispatches.append(
-                            f"{fargs.get('model') or current_model}@{fargs.get('reasoning_effort') or 'inherit'}"
-                        )
-                elif t == "event_msg" and pl.get("type") == "token_count":
-                    tot = (pl.get("info") or {}).get("total_token_usage")
-                    if isinstance(tot, dict):
-                        last_total = tot
-            if last_total:
-                key = f"{current_model}@{current_effort}"
-                b = add_bucket(buckets, key)
-                b["turns"] += max(1, turns)
-                total_in = int(last_total.get("input_tokens") or 0)
-                cached = int(last_total.get("cached_input_tokens") or 0)
-                uncached = max(0, total_in - cached)
-                cwrite = int(last_total.get("cache_write_input_tokens") or 0)
-                out_t = int(last_total.get("output_tokens") or 0)
-                reas_t = int(last_total.get("reasoning_output_tokens") or 0)
-                b["uncached_input_tokens"] += uncached
-                b["cached_input_tokens"] += cached
-                b["cache_write_tokens"] += cwrite
-                b["output_tokens"] += out_t
-                b["reasoning_output_tokens"] += reas_t
-                b["total_tokens"] += total_in + out_t
-        elif not thread_ids or not sessions_dir:
-            # Fallback: parse `codex exec --json` stdout events directly when rollouts are not available.
-            for ln in lines:
-                if not ln.strip().startswith("{"):
-                    continue
-                try:
-                    ev = json.loads(ln)
-                except ValueError:
-                    continue
-                if ev.get("type") == "item.completed":
-                    item = ev.get("item") or {}
-                    if "spawn_agent" in str(item.get("name") or item.get("tool") or ""):
-                        subagent_dispatches.append("spawn_agent")
-                if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
-                    u = ev["usage"]
-                    b = add_bucket(buckets, "codex-stdout")
-                    b["turns"] += 1
-                    total_in = int(u.get("input_tokens") or 0)
-                    cached = int(u.get("cached_input_tokens") or 0)
-                    uncached = max(0, total_in - cached)
-                    out_t = int(u.get("output_tokens") or 0)
-                    b["uncached_input_tokens"] += uncached
-                    b["cached_input_tokens"] += cached
-                    b["output_tokens"] += out_t
-                    b["total_tokens"] += total_in + out_t
-
+                    given = {}
+                dispatches.append(f"{given.get('model') or 'inherit'}@{given.get('reasoning_effort') or 'inherit'}")
+            elif kind == "token_count" and isinstance(total := (payload.get("info") or {}).get("total_token_usage"), dict):
+                total = {key: value for key, value in total.items() if isinstance(value, int)}
+                if counted is None:
+                    # The first total includes an earlier session that was carried on. A file that opens with the summary
+                    # of that session repeats its total before the first request. Otherwise one request has been made.
+                    last = {} if continued else payload["info"].get("last_token_usage") or total
+                    counted = {key: value - last.get(key, 0) for key, value in total.items()}
+                fresh, cached, written, output, reasoning = (
+                    max(0, total.get(key, 0) - counted.get(key, 0))
+                    for key in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
+                                "reasoning_output_tokens"))
+                counted = total
+                if fresh or output:
+                    add_usage(buckets, f"{model}@{effort}", turns, max(0, fresh - cached - written), cached, written, 0,
+                              output, reasoning)
+                    turns = 0
+    if not buckets:
+        # The output of `codex exec --json` names no model. It is used only when the saved session is gone.
+        for path in paths:
+            for event, _ in events(path):
+                item, usage = event.get("item") or {}, event.get("usage")
+                if event.get("type") == "item.completed" and "spawn_agent" in str(item.get("name") or item.get("tool") or ""):
+                    dispatches.append("inherit@inherit")
+                if event.get("type") == "turn.completed" and isinstance(usage, dict):
+                    cached = usage.get("cached_input_tokens") or 0
+                    add_usage(buckets, "codex-stdout", 1, max(0, (usage.get("input_tokens") or 0) - cached), cached, 0, 0,
+                              usage.get("output_tokens"))
     return {
         "buckets": buckets,
-        "subagent_dispatches": subagent_dispatches,
-        "rollout_files_counted": len(seen_files),
+        "session_model": session_model,
+        "subagent_dispatches": dispatches,
+        "warnings": [],
+        "rollout_files_counted": len(files),
         "native_total_cost_usd": None,
         "duration_seconds": None,
     }
 
 
+def agy_usage(event: dict[str, Any]) -> tuple[str, Any, Any, Any] | None:
+    """Model, uncached input, cache reads and output of one turn. Antigravity counts cache reads separately."""
+    if "model" not in event or not any(key in event for key in ("input_tokens", "output_tokens", "cache_read_tokens")):
+        return None
+    return (str(event["model"] or "gemini"), event.get("input_tokens"), event.get("cache_read_tokens"), event.get("output_tokens"))
+
+
 def parse_agy_transcripts(paths: list[Path], brain_root: Path | None = None) -> dict[str, Any]:
-    queue = [p for p in paths if p.is_file()]
-    visited: set[str] = set()
+    queue, visited = list(paths), set()
     buckets: dict[str, dict[str, Any]] = {}
-    subagent_dispatches: list[str] = []
+    dispatches: list[str] = []
     timestamps: list[str] = []
+    session_model = None
 
     while queue:
         cur = queue.pop(0)
-        ckey = str(cur.resolve())
-        if ckey in visited:
+        if not cur.is_file() or str(cur.resolve()) in visited:
             continue
-        visited.add(ckey)
-        for ln in cur.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if not ln.strip().startswith("{"):
-                continue
-            try:
-                ev = json.loads(ln)
-            except ValueError:
-                continue
-            created = str(ev.get("created_at") or "")
-            if created:
-                timestamps.append(created)
-            if "model" in ev and any(k in ev for k in ("input_tokens", "output_tokens", "cache_read_tokens")):
-                m_name = str(ev.get("model") or "gemini")
-                b = add_bucket(buckets, m_name)
-                b["turns"] += 1
-                uncached = int(ev.get("input_tokens") or 0)
-                cached = int(ev.get("cache_read_tokens") or 0)
-                out_t = int(ev.get("output_tokens") or 0)
-                b["uncached_input_tokens"] += uncached
-                b["cached_input_tokens"] += cached
-                b["output_tokens"] += out_t
-                b["total_tokens"] += uncached + cached + out_t
+        visited.add(str(cur.resolve()))
+        for ev, line in events(cur):
+            if ev.get("created_at"):
+                timestamps.append(str(ev["created_at"]))
+            if usage := agy_usage(ev):
+                model, fresh, cached, output = usage
+                session_model = session_model or model
+                add_usage(buckets, model, 1, fresh, cached, 0, 0, output)
             for tc in ev.get("tool_calls") or []:
                 if isinstance(tc, dict) and tc.get("name") == "invoke_subagent":
                     args = tc.get("args") or tc.get("arguments") or {}
@@ -923,26 +822,19 @@ def parse_agy_transcripts(paths: list[Path], brain_root: Path | None = None) -> 
                             args = json.loads(args)
                         except ValueError:
                             args = {}
-                    subagent_dispatches.append(str(args.get("Model") or "inherit").strip('"'))
-            content_str = str(ev.get("content") or "")
-            for uri_path in re.findall(r"file://(/[^\s\"'\\]+/transcript\.jsonl)", content_str + "\n" + ln):
-                child_from_uri = Path(uri_path)
-                if child_from_uri.is_file() and str(child_from_uri.resolve()) not in visited:
-                    queue.append(child_from_uri)
-            for cid in re.findall(
-                r"conversationId[\\'\"\s:=]+([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
-                content_str + "\n" + ln,
-            ):
-                roots = [brain_root] if brain_root else [cur.parent.parent.parent]
-                for rt in roots:
-                    if rt:
-                        child_tx = rt / cid / ".system_generated/logs/transcript.jsonl"
-                        if child_tx.is_file() and str(child_tx.resolve()) not in visited:
-                            queue.append(child_tx)
+                    dispatches.append(str(args.get("Model") or "inherit").strip('"'))
+            text = str(ev.get("content") or "") + "\n" + line
+            if "subagent" not in text:
+                continue  # Tool results also name other conversations.
+            queue += [Path(found) for found in re.findall(r"file://(/[^\s\"'\\]+/transcript\.jsonl)", text)]
+            queue += [(brain_root or cur.parent.parent.parent.parent) / found / ".system_generated/logs/transcript.jsonl"
+                      for found in re.findall(r"conversationId[\\'\"\s:=]+([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})", text)]
 
     return {
         "buckets": buckets,
-        "subagent_dispatches": subagent_dispatches,
+        "session_model": session_model,
+        "subagent_dispatches": dispatches,
+        "warnings": [],
         "transcripts_counted": len(visited),
         "visited_paths": visited,
         "min_created_at": min(timestamps) if timestamps else None,
@@ -960,80 +852,131 @@ def estimate_concurrent_agy_usd(
 ) -> tuple[float, int]:
     if not min_ts or not max_ts:
         return 0.0, 0
-    roots: list[Path] = []
     if agy_brain_root and agy_brain_root.is_dir():
-        roots.append(agy_brain_root)
-        sibling_app = agy_brain_root.parent.parent / "antigravity/brain"
-        sibling_cli = agy_brain_root.parent.parent / "antigravity-cli/brain"
-        for sib in (sibling_app, sibling_cli):
-            if sib.is_dir() and sib.resolve() != agy_brain_root.resolve():
-                roots.append(sib)
+        base = agy_brain_root.parent.parent
+        roots = [agy_brain_root, base / "antigravity/brain", base / "antigravity-cli/brain"]
     else:
-        for default_sub in (".gemini/antigravity/brain", ".gemini/antigravity-cli/brain"):
-            cand = Path.home() / default_sub
-            if cand.is_dir():
-                roots.append(cand)
+        roots = [Path.home() / ".gemini" / name / "brain" for name in ("antigravity", "antigravity-cli")]
 
-    other_usd = 0.0
-    other_turns = 0
-    date_prefix = min_ts[:13]
-    end_prefix = max_ts[:13]
-    for rt in roots:
-        for tx in rt.glob("*/.system_generated/logs/transcript.jsonl"):
-            try:
-                if str(tx.resolve()) in visited_paths:
-                    continue
-                for ln in tx.read_text(encoding="utf-8", errors="ignore").splitlines():
-                    if date_prefix not in ln and end_prefix not in ln and min_ts[:10] not in ln:
-                        continue
-                    if not ln.strip().startswith("{"):
-                        continue
-                    ev = json.loads(ln)
-                    ts = str(ev.get("created_at") or "")
-                    if min_ts <= ts <= max_ts and "model" in ev and any(
-                        k in ev for k in ("input_tokens", "output_tokens", "cache_read_tokens")
-                    ):
-                        other_turns += 1
-                        other_usd += estimate_usd(
-                            str(ev.get("model") or "gemini"),
-                            int(ev.get("input_tokens") or 0),
-                            int(ev.get("cache_read_tokens") or 0),
-                            0,
-                            int(ev.get("output_tokens") or 0),
-                        )
-            except (OSError, ValueError):
-                continue
+    other_usd, other_turns = 0.0, 0
+    for transcript in {path.resolve() for root in roots for path in root.glob("*/.system_generated/logs/transcript.jsonl")}:
+        if str(transcript) in visited_paths:
+            continue
+        try:
+            for ev, _ in events(transcript, "created_at"):
+                if min_ts <= str(ev.get("created_at") or "") <= max_ts and (usage := agy_usage(ev)):
+                    model, fresh, cached, output = usage
+                    other_turns += 1
+                    other_usd += estimate_usd(model, int(fresh or 0), int(cached or 0), 0, int(output or 0)) or 0.0
+        except OSError:
+            continue
     return round(other_usd, 4), other_turns
 
 
-def classify_bucket_role(
-    runtime: str,
-    bucket_key: str,
-    plan: dict[str, Any] | None,
-    subagent_dispatches: list[str],
-) -> str:
-    low = bucket_key.lower()
-    if runtime == "claude":
-        dispatched_low = {d.lower() for d in subagent_dispatches}
-        w_sub = str((plan or {}).get("worker", {}).get("subagent_model") or "").lower()
-        if "fable" in low:
-            return "auxiliary"
-        if "haiku" in low and "haiku" not in dispatched_low and w_sub != "haiku":
-            return "auxiliary"
-    if plan:
-        w_cli = str(plan.get("worker", {}).get("cli_model") or "").lower()
-        w_eff = str(plan.get("worker", {}).get("effort") or "").lower()
-        l_cli = str(plan.get("lead", {}).get("cli_model") or "").lower()
-        l_eff = str(plan.get("lead", {}).get("effort") or "").lower()
-        if w_cli and w_cli != l_cli and w_cli in low:
-            return "worker"
-        if w_cli == l_cli and w_eff and w_eff != l_eff and f"@{w_eff}" in low:
-            return "worker"
-    if runtime == "agy":
-        return "worker" if ("helium" in low or "hydrogen" in low or "flash" in low) else "lead"
-    if runtime == "claude":
-        return "worker" if ("sonnet" in low or "haiku" in low) else "lead"
-    return "worker" if ("@medium" in low or "@low" in low or "sol" in low or "luna" in low) else "lead"
+# Models that the apps start by themselves, such as web page reading, advice and the check of a requested command.
+BUILT_IN_HELPERS = ("haiku", "fable", "codex-auto-review")
+
+
+def same_family(planned: tuple[str, str | None], actual: tuple[str, str | None]) -> bool:
+    return planned[0] in actual[0]
+
+
+def stronger(one: str, other: str) -> bool:
+    """Whether a model costs more than another. The price is the only ranking that covers every family."""
+    prices = [REFERENCE_RATES_PER_MTOK.get(normalize_rate_key(name) or "", {}).get("output") for name in (one, other)]
+    return None not in prices and prices[0] > prices[1]
+
+
+def planned_models(plan: dict[str, Any] | None, session: tuple[str, str | None]) -> dict[str, tuple[str, str | None]]:
+    """Family and effort of each role. A role that inherits its model uses the one the session ran on."""
+    planned = {"lead": session, "reviewer": session}
+    for role in ("lead", "worker", "reviewer") if plan else ():
+        family, effort = identity(plan[role]["cli_model"], plan[role].get("effort"))
+        planned[role] = (session[0] if family == "inherit" else family, effort)
+    return planned
+
+
+def classify_bucket_role(bucket_key: str, planned: dict[str, tuple[str, str | None]], session: tuple[str, str | None],
+                         dispatches: list[str]) -> str:
+    actual, worker = identity(bucket_key), planned.get("worker")
+    chosen = {session[0], *(family for family, _ in planned.values()), *(identity(name)[0] for name in dispatches)}
+    if actual[0] in BUILT_IN_HELPERS and actual[0] not in chosen:
+        return "auxiliary"
+    if worker and same_family(worker, actual) and (
+            not same_family(planned["lead"], actual) or actual[1] == worker[1] != planned["lead"][1]):
+        return "worker"
+    return "lead" if actual[0] == session[0] or any(same_family(planned[role], actual) for role in ("lead", "reviewer")) else "other"
+
+
+def check_plan(plan: dict[str, Any], planned: dict[str, tuple[str, str | None]], session: tuple[str, str | None],
+               used: dict[str, int], dispatches: list[str]) -> tuple[bool, bool, str]:
+    """Whether the run followed the plan, whether the planned worker model did real work, and the reason."""
+    lead, worker = planned["lead"], planned["worker"]
+    one_model = plan["resolved_mode"] == "uniform" or worker == lead
+    # When lead and worker share a family, only the effort tells a planned worker from a reviewer.
+    asked = sum(same_family(worker, call) and (worker[0] != lead[0] or call[1] == worker[1]) for call in map(identity, dispatches))
+    # On the level of the worker, the usage of the session itself cannot be told from that of a worker.
+    on_worker = not one_model and same_family(worker, session) and (session[1] == worker[1] or worker[0] != lead[0])
+    verified = bool(asked and used["worker"]) and not (one_model or on_worker or plan["worker"]["subagent_model"] == "inherit")
+    lead_ran = same_family(lead, session) and not on_worker if session[0] else used["lead"]
+    # The owner may open the conversation on a stronger model. That does not weaken the judgement stages.
+    if not lead_ran and plan["lead"]["cli_model"] != "inherit" and (one_model or not stronger(session[0], lead[0])):
+        return False, verified, f"主担当が計画した{plan['lead']['label']}で動いた記録がありません"
+    if one_model:
+        mixed = used["worker"] + used["other"]
+        return not mixed, False, "同一モデルの計画に対して別のモデルが動いています" if mixed else "全工程が同じ系統のモデルで動いたことを確認"
+    if plan["worker"]["subagent_model"] == "inherit":
+        return True, False, "分担先が会話のモデルを引き継ぐ計画のため、実使用量だけを確認"
+    if verified:
+        return True, True, "計画した分担モデルの実使用量を確認"
+    if used["worker"] and dispatches:  # An agent definition can name the model instead of the call.
+        return True, False, "計画した分担モデルの使用量はありますが、それを指定した分担の記録がありません"
+    if asked:
+        return True, False, f"計画した分担モデルを指定した記録が{asked}件ありますが、その使用量は記録にありません"
+    if dispatches:
+        return False, False, f"分担{len(dispatches)}件の中に、計画した{plan['worker']['label']}を使ったものがありません"
+    return False, False, "分担の記録がなく、主担当がすべての工程を実行しています"
+
+
+def usage_warnings(plan: dict[str, Any] | None, planned: dict[str, tuple[str, str | None]], session: tuple[str, str | None],
+                   rows: dict[str, dict[str, Any]]) -> list[str]:
+    """Differences that do not break the plan but change how its numbers read."""
+    found = []
+    for key, row in rows.items():
+        name = key.partition("@")[0]
+        rate = normalize_rate_key(name)
+        if row["api_equivalent_usd"] is None:
+            found.append(f"`{name}`は料金が分からないため、換算使用量に含めていません")
+        elif row["native_cost_usd"] is None and rate and not name.lower().startswith(rate) and re.search(r"\d", name):
+            found.append(f"`{name}`の換算には`{rate}`の料金を使っています")
+        if not plan:
+            continue
+        if row["role_tier"] == "other":
+            found.append(f"計画にない`{name}`の使用量があります")
+        versions = {re.sub(r"-(?:low|medium|high|xhigh)$", "", plan[role]["cli_model"]) for role in planned
+                    if same_family(planned[role], identity(key))}
+        if versions and row["role_tier"] in ("lead", "worker") and not any(
+                name.startswith(version) or not re.search(r"\d", version) for version in versions):
+            found.append(f"計画した`{'`、`'.join(sorted(versions))}`ではなく`{name}`が動きました")
+    if plan and session[0] and not same_family(planned["lead"], session):
+        found.append(f"主担当は計画した`{plan['lead']['cli_model']}`ではなく`{normalize_rate_key(session[0]) or session[0]}`で動きました")
+    elif plan and session[1] and planned["lead"][1] and session[1] != planned["lead"][1]:
+        found.append(f"主担当の強度は計画の`{planned['lead'][1]}`ではなく`{session[1]}`です")
+    return found
+
+
+def read_plan(work_dir: Path) -> tuple[dict[str, Any] | None, str]:
+    """The saved plan, and whether its file is ok, missing or unreadable."""
+    path = work_dir / "routing-plan.json"
+    if not path.exists():
+        return None, "missing"
+    try:
+        plan = json.loads(path.read_text(encoding="utf-8"))
+        names = [plan["resolved_mode"], plan["lead"]["label"], plan["worker"]["label"], plan["worker"]["subagent_model"],
+                 *(plan[role]["cli_model"] for role in ("lead", "worker", "reviewer"))]
+    except (OSError, ValueError, LookupError, TypeError):
+        return None, "unreadable"
+    return (plan, "ok") if all(name and isinstance(name, str) for name in names) else (None, "unreadable")
 
 
 def audit_usage(
@@ -1046,8 +989,7 @@ def audit_usage(
     agy_after: Path | None = None,
     wall_seconds: float | None = None,
 ) -> dict[str, Any]:
-    plan_file = work_dir / "routing-plan.json"
-    plan = json.loads(plan_file.read_text(encoding="utf-8")) if plan_file.is_file() else None
+    plan, plan_file = read_plan(work_dir)
 
     if runtime == "claude":
         parsed = parse_claude_stream(log_paths)
@@ -1056,42 +998,23 @@ def audit_usage(
     else:
         parsed = parse_agy_transcripts(log_paths, agy_brain_root)
 
-    buckets = parsed["buckets"]
-    total_tokens = 0
-    worker_tokens = 0
-    lead_tokens = 0
-    auxiliary_tokens = 0
-    total_est_usd = 0.0
-    model_rows: dict[str, Any] = {}
-
-    for m_key, b in buckets.items():
-        usd = (
-            float(b["native_cost_usd"])
-            if isinstance(b.get("native_cost_usd"), (int, float))
-            else estimate_usd(
-                m_key.split("@")[0],
-                b["uncached_input_tokens"],
-                b["cached_input_tokens"],
-                b["cache_write_tokens"],
-                b["output_tokens"],
-            )
-        )
-        role_tier = classify_bucket_role(runtime, m_key, plan, parsed["subagent_dispatches"])
-        total_tokens += b["total_tokens"]
-        if role_tier == "worker":
-            worker_tokens += b["total_tokens"]
-        elif role_tier == "auxiliary":
-            auxiliary_tokens += b["total_tokens"]
-        else:
-            lead_tokens += b["total_tokens"]
-        total_est_usd += usd
-        model_rows[m_key] = {
-            **b,
-            "role_tier": role_tier,
-            "api_equivalent_usd": round(usd, 4),
-        }
-
-    api_usd = parsed["native_total_cost_usd"] if parsed["native_total_cost_usd"] is not None else round(total_est_usd, 4)
+    dispatches = parsed["subagent_dispatches"]
+    session = identity(parsed["session_model"] or "", parsed.get("session_effort"))
+    planned = planned_models(plan, session)
+    used = dict.fromkeys(("lead", "worker", "auxiliary", "other"), 0)
+    model_rows: dict[str, dict[str, Any]] = {}
+    for key, row in parsed["buckets"].items():
+        usd = row["native_cost_usd"]
+        if usd is None:
+            usd = estimate_usd(key.partition("@")[0], row["uncached_input_tokens"], row["cached_input_tokens"],
+                               row["cache_write_tokens"], row["output_tokens"], row["cache_write_1h_tokens"])
+        role = classify_bucket_role(key, planned, session, dispatches)
+        used[role] += row["total_tokens"]
+        model_rows[key] = {**row, "role_tier": role, "api_equivalent_usd": None if usd is None else round(usd, 4)}
+    total_tokens = sum(used.values())
+    api_usd = parsed["native_total_cost_usd"]
+    if api_usd is None:
+        api_usd = round(sum(row["api_equivalent_usd"] or 0.0 for row in model_rows.values()), 4)
 
     agy_quota_delta: dict[str, Any] | None = None
     if agy_before and agy_after and agy_before.is_file() and agy_after.is_file():
@@ -1126,38 +1049,28 @@ def audit_usage(
             "isolated_target_weekly_points_est": isolated_weekly,
         }
 
-    resolved_mode = plan["resolved_mode"] if plan else "unknown"
-    compliant = True
-    compliance_note = "計画ファイルなしのため使用量集計のみ実施"
-    if plan:
-        if any(plan.get(role, {}).get("subagent_model") == "inherit" for role in ("lead", "worker", "reviewer")):
-            compliant = total_tokens > 0
-            compliance_note = ("モデル継承を許可した計画で実使用量を確認" if compliant
-                               else "モデル継承を許可した計画ですが実使用量の記録がありません")
-        elif resolved_mode == "uniform":
-            compliant = worker_tokens == 0
-            compliance_note = "全トークンが上位モデルで実行されたことを確認" if compliant else "同一モデル指定にもかかわらず中位モデルが混在"
-        elif resolved_mode == "tiered":
-            compliant = worker_tokens > 0 or len(parsed["subagent_dispatches"]) > 0
-            compliance_note = "収集分担モデルへの実委任をログで確認" if compliant else "分担モードにもかかわらず中位モデルの稼働記録が0件"
-        else:
-            compliance_note = "個別指定モードのログを集計"
-
+    # None stands for a comparison that could not be made. It is neither a match nor a mismatch.
+    compliant, verified, note = ((None, False, "実使用量の記録がありません") if not total_tokens
+                                 else check_plan(plan, planned, session, used, dispatches) if plan
+                                 else (None, False, {"missing": "計画ファイルなしのため使用量集計のみ実施",
+                                                     "unreadable": "`routing-plan.json`を読めないため使用量集計のみ実施"}[plan_file]))
     actual = {
         "schema_version": 1,
         "runtime": runtime,
-        "resolved_mode": resolved_mode,
+        "resolved_mode": plan["resolved_mode"] if plan else "unknown",
+        "plan_file": plan_file,
         "compliant": compliant,
-        "compliance_note": compliance_note,
+        "compliance_note": note,
+        "tier_delegation_verified": verified,
+        "warnings": parsed["warnings"] + usage_warnings(plan, planned, session, model_rows),
+        "session_model": parsed["session_model"],
         "wall_seconds": round(wall_seconds, 1) if wall_seconds is not None else parsed.get("duration_seconds"),
-        "subagent_dispatches": parsed["subagent_dispatches"],
+        "subagent_dispatches": dispatches,
         "models": model_rows,
         "totals": {
             "total_tokens": total_tokens,
-            "lead_tokens": lead_tokens,
-            "worker_tokens": worker_tokens,
-            "auxiliary_tokens": auxiliary_tokens,
-            "worker_token_share_pct": round(worker_tokens * 100.0 / total_tokens, 1) if total_tokens else 0.0,
+            **{f"{role}_tokens": tokens for role, tokens in used.items()},
+            "worker_token_share_pct": round(used["worker"] * 100.0 / total_tokens, 1) if total_tokens else 0.0,
             "api_equivalent_usd": api_usd,
             "api_equivalent_label_ja": f"API料金で${api_usd:.2f}相当の使用量",
         },
@@ -1168,16 +1081,19 @@ def audit_usage(
 
 def render_usage_markdown(actual: dict[str, Any]) -> str:
     tot = actual["totals"]
+    verdict = {True: "合格", False: "不一致", None: "未確認"}[actual["compliant"]]
     lines = [
         "# モデル実行証跡と使用量集計",
         "",
         f"- 実行環境：{actual['runtime']}",
         f"- 実行モード：{actual['resolved_mode']}",
-        f"- 計画との一致：{'合格' if actual['compliant'] else '不一致'}・{actual['compliance_note']}",
+        f"- 計画との一致：{verdict}・{actual['compliance_note']}",
+        f"- 分担モデルの稼働：{'実使用量で確認済み' if actual['tier_delegation_verified'] else '未確認'}",
         f"- 所要時間：{actual['wall_seconds']}秒" if actual.get("wall_seconds") is not None else "- 所要時間：未計測",
         f"- 総トークン数：{tot['total_tokens']:,}トークン",
         f"- 中位分担モデルのトークン比率：{tot['worker_token_share_pct']}%",
         f"- 換算使用量：{tot['api_equivalent_label_ja']}",
+        *(f"- 注意：{warning}" for warning in actual["warnings"]),
     ]
     if actual.get("antigravity_quota"):
         aq = actual["antigravity_quota"]
@@ -1194,16 +1110,17 @@ def render_usage_markdown(actual: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "| モデルと強度 | 役割階層 | ターン数 | 非キャッシュ入力 | キャッシュ読取 | 出力トークン | 思考トークン | 合計トークン | 換算使用量 |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---|",
+            "| モデルと強度 | 役割階層 | ターン数 | 非キャッシュ入力 | キャッシュ読取 | キャッシュ書込 | 出力トークン | 思考トークン | 合計トークン | 換算使用量 |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
         ]
     )
     for m_key, row in actual["models"].items():
-        role_ja = {"worker": "中位収集", "auxiliary": "SDK内蔵補助"}.get(row["role_tier"], "上位判断")
+        role_ja = {"lead": "上位判断", "worker": "中位収集", "auxiliary": "内蔵補助", "other": "その他"}[row["role_tier"]]
+        usd = row["api_equivalent_usd"]
         lines.append(
             f"| {m_key} | {role_ja} | {row['turns']} | {row['uncached_input_tokens']:,} | {row['cached_input_tokens']:,} "
-            f"| {row['output_tokens']:,} | {row['reasoning_output_tokens']:,} | {row['total_tokens']:,} "
-            f"| API料金で${row['api_equivalent_usd']:.2f}相当の使用量 |"
+            f"| {row['cache_write_tokens']:,} | {row['output_tokens']:,} | {row['reasoning_output_tokens']:,} | {row['total_tokens']:,} "
+            f"| {'料金不明' if usd is None else f'API料金で${usd:.2f}相当の使用量'} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -1227,6 +1144,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
         review_override=(args.review_model, args.review_effort),
     )
     (work_dir / "routing-plan.json").write_text(json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    for warning in plan["warnings"]:
+        sys.stderr.write(f"注意：{warning}\n")
     md = render_routing_markdown(plan)
     (work_dir / "routing-plan.md").write_text(md, encoding="utf-8")
     if args.json:
@@ -1238,26 +1157,25 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 def cmd_quota_gate(args: argparse.Namespace) -> int:
     settings, _ = load_shared_settings(args.models_file)
-    floor = args.floor if args.floor is not None else float(settings.get("research", {}).get("geminiWeeklyFloor", 0.20))
-    if args.usage_file:
-        raw = Path(args.usage_file).read_text(encoding="utf-8")
-    else:
-        try:
-            proc = subprocess.run(["agy", "-p", "/usage", "--output-format", "json"],
-                                  capture_output=True, encoding="utf-8", timeout=30)
-        except OSError:
-            sys.stderr.write("agyを起動できません。Antigravityの導入とPATHを確認するか、--usage-fileを指定してください。\n")
-            return 2
-        if proc.returncode != 0 or not proc.stdout.strip():
-            sys.stderr.write("Antigravityの利用枠を取得できませんでした。\n")
-            return 2
-        raw = proc.stdout
+    sys.stderr.write("".join(f"注意：{warning}\n" for warning in settings["_warnings"]))
+    if args.floor is None and re.search(r"設定ファイル`|`research`|geminiWeeklyFloor", "".join(settings["_warnings"])):
+        sys.stderr.write("利用枠の下限を設定から読めないため停止しました。設定を直すか、--floorで指定してください。\n")
+        return 2
+    floor = args.floor if args.floor is not None else float(settings["research"]["geminiWeeklyFloor"])
+    try:
+        raw = Path(args.usage_file).read_text(encoding="utf-8") if args.usage_file else subprocess.run(
+            ["agy", "-p", "/usage", "--output-format", "json"],
+            capture_output=True, encoding="utf-8", timeout=30, check=True).stdout
+        parsed = parse_agy_usage_json(raw)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.stderr.write(f"Antigravityの利用枠を取得できません。{type(exc).__name__}\n"
+                         "agyの導入とPATHを確認するか、--usage-fileを指定してください。\n")
+        return 2
     if args.save_to:
         Path(args.save_to).write_text(raw, encoding="utf-8")
-    parsed = parse_agy_usage_json(raw)
     weekly = (parsed.get("gemini-weekly") or {}).get("remaining_fraction")
     five_h = (parsed.get("gemini-5h") or {}).get("remaining_fraction")
-    ok = weekly is None or weekly >= floor
+    ok = weekly is not None and weekly >= floor
     payload = {
         "ok": ok,
         "floor_fraction": floor,
@@ -1267,6 +1185,9 @@ def cmd_quota_gate(args: argparse.Namespace) -> int:
         "reset_time": (parsed.get("gemini-weekly") or {}).get("reset_time"),
     }
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    if weekly is None:
+        sys.stderr.write("Geminiの週間残枠が結果にありません。Antigravityの画面で残りを確かめてください。\n")
+        return 2
     if not ok:
         sys.stderr.write(f"Antigravity週間残枠が下限{floor * 100:.0f}%未満のため停止しました。\n")
         return 4
@@ -1277,12 +1198,12 @@ def cmd_audit_usage(args: argparse.Namespace) -> int:
     work_dir = Path(args.work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     log_paths: list[Path] = []
-    for pattern in args.log or []:
-        expanded = glob.glob(pattern)
-        if expanded:
-            log_paths.extend(Path(p) for p in sorted(expanded))
-        else:
-            log_paths.append(Path(pattern))
+    for pattern in map(os.path.expanduser, args.log):
+        found = [pattern] if os.path.isfile(pattern) else [name for name in sorted(glob.glob(pattern)) if os.path.isfile(name)]
+        if not found:
+            sys.stderr.write(f"実行ログがありません：{pattern}\n")
+            return 2
+        log_paths.extend(map(Path, found))
     codex_dir = Path(args.codex_sessions_dir).expanduser() if args.codex_sessions_dir else (Path.home() / ".codex/sessions")
     agy_root = Path(args.agy_brain_root).expanduser() if args.agy_brain_root else None
     actual = audit_usage(
@@ -1302,7 +1223,9 @@ def cmd_audit_usage(args: argparse.Namespace) -> int:
         sys.stdout.write(json.dumps(actual, ensure_ascii=False, indent=2) + "\n")
     else:
         sys.stdout.write(md)
-    return 0 if actual["compliant"] or not args.strict else 3
+    # A log without usage or a broken plan leaves nothing to check, which must not look like success.
+    unchecked = not actual["totals"]["total_tokens"] or actual["plan_file"] == "unreadable"
+    return 3 if unchecked or args.strict and not actual["compliant"] else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1317,11 +1240,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--track", action="append", default=[])
     p_plan.add_argument("--models-file", default=None)
     p_plan.add_argument("--lead-model", default=None)
-    p_plan.add_argument("--lead-effort", default=None)
+    p_plan.add_argument("--lead-effort", choices=EFFORTS, default=None)
     p_plan.add_argument("--worker-model", default=None)
-    p_plan.add_argument("--worker-effort", default=None)
+    p_plan.add_argument("--worker-effort", choices=EFFORTS, default=None)
     p_plan.add_argument("--review-model", default=None)
-    p_plan.add_argument("--review-effort", default=None)
+    p_plan.add_argument("--review-effort", choices=EFFORTS, default=None)
     p_plan.add_argument("--json", action="store_true")
     p_plan.set_defaults(func=cmd_plan)
 
@@ -1335,7 +1258,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit = sub.add_parser("audit-usage", help="Verify actual subagent models and aggregate tokens/cost/quota")
     p_audit.add_argument("work_dir")
     p_audit.add_argument("--runtime", choices=RUNTIMES, required=True)
-    p_audit.add_argument("--log", action="append", default=[])
+    p_audit.add_argument("--log", action="append", required=True,
+                         help="claude: stream-json output or ~/.claude/projects/<project>/<session>.jsonl; "
+                              "codex: `codex exec --json` output or a rollout file; agy: transcript.jsonl")
     p_audit.add_argument("--codex-sessions-dir", default=None)
     p_audit.add_argument("--agy-brain-root", default=None)
     p_audit.add_argument("--agy-usage-before", default=None)

@@ -317,7 +317,10 @@ def _saved_row(topic: Path, file: str) -> dict:
     """file を saved_verified で持つ corpus の行。無ければ断る（保存の記録と実ファイルの両方で確認済みのものだけ）。"""
     if not isinstance(file, str) or not file:
         raise ValueError("file は原文のファイル名")
-    row = saved_rows_by_file(topic).get(file)
+    rows = saved_rows_by_file(topic)
+    # 同じ名前でも、濁点を分けた形（NFD）で保存した名前と、渡された名前の符号化が違うことがある
+    row = rows.get(file) or next((r for name, r in rows.items() if unicodedata.normalize("NFC", name)
+                                  == unicodedata.normalize("NFC", file)), None)
     if row is None:
         raise ValueError(f"原文 {file} は fetch-log.jsonl と sources/ で saved_verified と確認できない")
     return row
@@ -371,10 +374,11 @@ def add_fact(topic: Path, *, file: str, line: int, end: int | None = None, text:
     meta = load_meta(topic)
     row = _saved_row(topic, file)
     _check_origin_claim(row, origin)
-    quote = {"file": file, "line": line, "end": end, "text": text}
+    quote = {"file": row["file"], "line": line, "end": end, "text": text}
     check = _core.verify_quote_file(Path(os.path.realpath(topic)) / corpus.SOURCES_DIR, quote, strict_omission=True)
     if not check.ok:
-        raise ValueError(f"抜き書きを原文と照合できない: {check.reason}")
+        hint = "" if end else "。--lineの2行先より後ろまで続く文は、終わりの行を--endで指定する"
+        raise ValueError(f"抜き書きを原文と照合できない: {check.reason}{hint}")
     records = read_records(topic, "F")
     record = {"schema_version": SCHEMA_VERSION, "id": _allocate_id(meta, records, "F", fact_id),
               "status": STATUS_ACTIVE, "created_at": now_text(now), **quote, "claim": claim,
@@ -471,8 +475,15 @@ def minus_normalized(text: str) -> str:
     return _EN_DASH_MINUS.sub("-", text.replace("−", "-"))
 
 
+# NFKC は上付きの指数を下ろし、10⁹ を 109 にする
+_EXPONENT_START = re.compile(r"(?<=\d)(?=[⁻⁺]?[⁰¹²³⁴-⁹])")
+# 小数点に「·」を使う雑誌がある（5·3%）。指数の付く「5·10^3」の「·」は掛け算
+_RAISED_POINT = re.compile(r"(?<![\d.·])(\d+)·(\d+)(?![\d·^])")
+
+
 def _nfkc(text: str) -> str:
     """全角の数字・記号を半角にそろえる（NFC でなく NFKC。数の照合だけに使い、保存する文字列には使わない）。"""
+    text = _RAISED_POINT.sub(r"\1.\2", _EXPONENT_START.sub("^", text))
     return minus_normalized(unicodedata.normalize("NFKC", text))
 
 
@@ -507,7 +518,8 @@ def parse_number_literal(number: str) -> Fraction:
 def _number_stands_alone(hay: str, at: int, length: int, signed: bool) -> bool:
     """hay[at:at+length] が、別の数の一部（15 の 5・2.5 の 5・-5 の 5）でないか。"""
     if signed:
-        if hay[at - 1:at].isalnum() and at > 0:
+        # 仮名や漢字の直後の符号は負号（「差は-0.8」）。英数字と「^」の直後は、語の中のハイフンか指数
+        if not _core.after_minus(hay, at + 1) or hay[at - 1:at] == "^":
             return False
     elif _core.inside_number(hay, at) or _core.after_minus(hay, at):
         return False

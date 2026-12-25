@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-citation_chain.py  ―  codex-refs モード C（芋づる）用の決定論的ツール
+citation_chain.py  ―  引用と著者でたどる決定論的ツール
 
 キーワード検索（モード A/B）では届かない文献に、引用と著者でたどって届く。
 発想は imozuru（MaryCache/imozuru）と SR の citation searching / snowballing。
 ただし出口は必ず PMID に揃え、書誌は pubmed_search.py の efetch で実取得する
-（PMID を記憶・推測で書かない、という codex-refs の核心ルールを崩さない）。
+（PMID を記憶・推測で書かない、という核心ルールを崩さない）。
 
 サブコマンド:
   refs    <PMID>   後ろへ: その論文の参考文献
@@ -90,6 +90,7 @@ def get_json(url, params=None, timeout=60, max_retry=3):
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as e:
+            e.close()
             if e.code == 404:
                 return None
             if e.code in (429, 500, 502, 503, 504) and attempt < max_retry:
@@ -106,6 +107,8 @@ def get_json(url, params=None, timeout=60, max_retry=3):
 
 
 def _warn(src, e):
+    if isinstance(e, urllib.error.HTTPError):
+        e.close()
     sys.stderr.write(f"  [{src}] 取得できず（他の出どころで続行）: {e}\n")
 
 
@@ -170,11 +173,7 @@ def openalex_work(pmid):
 
 
 def _oa_page(params):
-    try:
-        return get_json(f"{OPENALEX}/works", params) or {}
-    except (OSError, ValueError, http.client.HTTPException) as error:
-        _warn("OpenAlex", error)
-        return {}
+    return get_json(f"{OPENALEX}/works", params) or {}
 
 
 def openalex_refs(work, limit=200):
@@ -233,19 +232,22 @@ def fulltext_pmc(pmcid, outdir, pmid):
     body = root.find(".//body")
     if body is None:
         return None  # 出版社の制限で本文 XML が出ないことがある
-    paras = [" ".join("".join(p.itertext()).split()) for p in body.iter() if p.tag in ("title", "p")]
+    # 表の数値は p に入らないので、行ごとに「 | 」でつないで残す
+    paras = [" | ".join(" ".join(ps._text(c).split()) for c in p if c.tag in ("th", "td"))
+             if p.tag == "tr" else " ".join(ps._text(p).split())
+             for part in (body, *root.iter("floats-group")) for p in part.iter() if p.tag in ("title", "p", "tr")]
     path = os.path.join(outdir, f"PMID{pmid}_PMC{pmcid}.txt")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(x for x in paras if x) + "\n")
     pmids, dois, unresolved = [], [], []
     for ref in root.iter("ref"):
-        pm = ref.find(".//pub-id[@pub-id-type='pmid']")
-        do = ref.find(".//pub-id[@pub-id-type='doi']")
-        if pm is not None and (pm.text or "").strip().isdigit():
-            pmids.append(pm.text.strip())
-        elif do is not None and do.text:
-            dois.append(do.text.strip())
-        else:
+        # 1 つの ref に複数の論文が入ることがある
+        pm = [x for x in ((y.text or "").strip() for y in ref.iterfind(".//pub-id[@pub-id-type='pmid']")) if x.isdigit()]
+        do = [x.text.strip() for x in ref.iterfind(".//pub-id[@pub-id-type='doi']") if x.text]
+        pmids += pm
+        if len(do) > len(pm):
+            dois += do
+        if not pm and not do:
             unresolved.append(" ".join(t.strip() for t in ref.itertext() if t.strip())[:200])
     return path, pmids, dois, unresolved
 
@@ -281,12 +283,14 @@ def fulltext_pdf(url, outdir, pmid):
 
 
 def dois_to_pmids(dois):
-    out = []
+    """(PMID の一覧, PubMed で引けなかった DOI)。"""
+    out, found = [], set()
     for i in range(0, len(dois), 50):
         term = " OR ".join(f'"{d}"[doi]' for d in dois[i:i + 50])
         _, ids = ps.esearch(term, retmax=200)
         out += ids
-    return out
+        found |= {r.get("doi", "").lower() for r in ps.efetch_many(ids).values()}
+    return out, [d for d in dois if d.lower() not in found]
 
 
 # ============================================================
@@ -296,7 +300,7 @@ def load_known(spec):
     known = set()
     for path in [p for p in (spec or "").split(",") if p.strip()]:
         with open(path.strip(), encoding="utf-8-sig", newline="") as f:
-            for r in csv.DictReader(f):
+            for r in csv.DictReader(f, delimiter="\t" if path.strip().lower().endswith(".tsv") else ","):
                 for col in ("PubMed_ID", "pmid", "PMID", "pmids"):
                     known.update(re.findall(r"\d{5,9}", r.get(col) or ""))
     return known
@@ -307,11 +311,18 @@ def short_types(ptypes):
     return "/".join(s[:2]) or "—"
 
 
-def report(seed_desc, found, args, unresolved=()):
+def report(seed_desc, found, args, unresolved=(), total=None, seed=None):
     """found: {pmid: set(出どころ記号)}"""
     known = load_known(args.known)
     recs, cnt = {}, {}
     ids = list(found)
+    if seed:
+        try:
+            flags = ps.efetch_many([seed]).get(seed, {}).get("_flags", [])
+            if flags:
+                print(f"【{'・'.join(flags)}】起点の論文 PMID {seed}")
+        except (OSError, ValueError, ET.ParseError, RuntimeError, http.client.HTTPException) as error:
+            _warn("PubMed", error)
     for i in range(0, len(ids), BATCH):
         try:
             recs.update(ps.efetch_many(ids[i:i + BATCH]))
@@ -330,13 +341,15 @@ def report(seed_desc, found, args, unresolved=()):
         y = rec.get("Year", "")
         if args.since and not (y[:4].isdigit() and int(y[:4]) >= args.since):
             continue
-        rows.append({"pmid": pmid, "year": y, "type": short_types(rec["_pubtypes"]),
+        rows.append({"pmid": pmid, "year": y,
+                     "type": "/".join([*rec.get("_flags", []), short_types(rec["_pubtypes"])]),
                      "cited": cnt[pmid] if cnt.get(pmid) is not None else "—", "src": "".join(sorted(found[pmid])),
                      "status": "既知" if pmid in known else "新規",
                      "first": (rec.get("Author", "").split(";")[0] or "—").strip(),
                      "title": rec.get("Title", "")})
     rows.sort(key=lambda r: (r["status"] != "新規", -int(r["cited"]) if r["cited"] != "—" else 1))
-    print(f"\n=== {seed_desc}: 関連 {len(found)} 件 → 条件後 {len(rows)} 件（新規を先、被引用の多い順）===")
+    capped = f"{total} 件中 {len(found)} 件だけ取得" if total and total > len(found) else f"{len(found)} 件"
+    print(f"\n=== {seed_desc}: 関連 {capped} → 条件後 {len(rows)} 件（新規を先、被引用の多い順）===")
     print("  PMID      | 年   | 種別   | 被引用 | 出どころ | 状態 | 筆頭 | 題名")
     for r in rows[:args.top]:
         print(f"  {r['pmid']:>9} | {r['year'][:4]:4} | {r['type']:6} | {r['cited']:>6} | "
@@ -347,9 +360,9 @@ def report(seed_desc, found, args, unresolved=()):
         k = sum(r["status"] == "既知" for r in rows)
         print(f"\n[既知率] 条件後 {len(rows)} 件中 既知 {k}・新規 {len(rows) - k}"
               f"（既知率 {100 * k / len(rows):.0f}%）" if rows else "\n[既知率] 条件後 0 件")
-    lost = len(found) - len(recs)
+    lost = [p for p in found if p not in recs]
     if lost:
-        print(f"[note] PMID はあるが efetch で書誌が取れなかった {lost} 件は除外")
+        print(f"[note] 書誌を取れず除外した {len(lost)} 件（書籍の章か通信の失敗）: {', '.join(lost)}")
     if unresolved:
         print(f"\n[未解決] PMID に戻せなかった参考文献 {len(unresolved)} 件"
               f"（必要なものだけ pubmed_search.py --peek で題名検索して確かめる。推測で PMID を書かない）:")
@@ -363,11 +376,11 @@ def report(seed_desc, found, args, unresolved=()):
         print(f"[tsv] {args.tsv} に {len(rows)} 件保存")
     print("\n[次] 選んだ PMID は pubmed_search.py --keep <PMID> --note \"PMID=理由\" "
           "--quote \"PMID=抄録の一文\" --out <csv> で確定。")
-    return 0 if rows else 3
+    return 1 if found and not recs else 0 if rows else 3
 
 
 def collect(pmid, direction, limit=200):
-    found, srcs_ok = {}, []
+    found, srcs_ok, failed = {}, [], []
 
     def add(src, ids):
         for p in ids:
@@ -381,32 +394,44 @@ def collect(pmid, direction, limit=200):
         add("I", [str(x) for x in (d.get("references") if direction == "refs" else d.get("cited_by")) or []])
     except Exception as e:
         _warn("iCite", e)
+        failed.append("I")
     try:
         add("P", elink(pmid, "pubmed_pubmed_refs" if direction == "refs" else "pubmed_pubmed_citedin"))
     except Exception as e:
         _warn("elink", e)
+        failed.append("P")
     try:
         ids, unresolved = epmc_list(pmid, "references" if direction == "refs" else "citations", limit)
         add("E", ids)
     except Exception as e:
         _warn("EuropePMC", e)
+        failed.append("E")
     try:
         w = openalex_work(pmid)
         add("O", openalex_refs(w, limit) if direction == "refs" else openalex_cites(w, limit))
     except Exception as e:
         _warn("OpenAlex", e)
-    sys.stderr.write(f"[{direction}] PMID {pmid}: " + ", ".join(srcs_ok) + "\n")
+        failed.append("O")
+    if not srcs_ok:
+        raise RuntimeError("引用の出どころ 4 つすべてに接続できません（引用が 0 件という意味ではない）")
+    print(f"[{direction}] PMID {pmid}: " + ", ".join(srcs_ok) + (f"／取得失敗 {','.join(failed)}" if failed else ""))
+    total = len(found)
     if not found:
         sys.stderr.write("  0 件。出て1年ほどの論文は引用の登録が追いついていない（0 件 ≠ 無い）。"
                          "refs なら fulltext、cites なら similar か題名でのキーワード検索へ。\n")
     if len(found) > limit:
         sys.stderr.write(f"候補 {len(found)} 件から複数の出典で一致したものを優先して {limit} 件に制限\n")
-        found = dict(sorted(found.items(), key=lambda item: -len(item[1]))[:limit])
-    return found, unresolved
+        try:
+            cites = {p: d.get("citation_count") or 0 for p, d in icite(list(found)[:2000], "pmid,citation_count").items()}
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            _warn("iCite", e)
+            cites = {}
+        found = dict(sorted(found.items(), key=lambda item: (-len(item[1]), -cites.get(item[0], 0)))[:limit])
+    return found, unresolved, total
 
 
 def main():
-    ap = argparse.ArgumentParser(description="codex-refs モード C: 芋づる式の文献たどり")
+    ap = argparse.ArgumentParser(description="芋づる式の文献たどり")
     ap.add_argument("cmd", choices=["refs", "cites", "similar", "author", "fulltext"])
     ap.add_argument("target", help="PMID（author のときは著者名 例 \"Morin CM\"）")
     ap.add_argument("--seed", help="author: この PMID の共著者・所属で同名別人を減らす")
@@ -425,13 +450,13 @@ def main():
 
     try:
         if args.cmd in ("refs", "cites"):
-            found, unresolved = collect(args.target, args.cmd, args.max_results)
+            found, unresolved, total = collect(args.target, args.cmd, args.max_results)
             label = "参考文献（後ろへ）" if args.cmd == "refs" else "被引用（前へ）"
-            sys.exit(report(f"PMID {args.target} の{label}", found, args, unresolved))
+            sys.exit(report(f"PMID {args.target} の{label}", found, args, unresolved, total, args.target))
 
         if args.cmd == "similar":
             found = {p: {"P"} for p in elink(args.target, "pubmed_pubmed")[:200] if p != args.target}
-            sys.exit(report(f"PMID {args.target} の類似論文（PubMed Similar articles 上位 200）", found, args))
+            sys.exit(report(f"PMID {args.target} の類似論文（PubMed Similar articles 上位 200）", found, args, seed=args.target))
 
         if args.cmd == "author":
             term = f"{args.target}[au]"
@@ -466,13 +491,20 @@ def main():
                 try:
                     res, how = fulltext_pdf(url, args.dir, args.target), f"OA PDF {url}"
                 except Exception as e:
+                    if isinstance(e, urllib.error.HTTPError):
+                        e.close()
                     print(f"[fulltext] PDF 取得失敗: {e}\n  URL: {url}\n  → ユーザーにブラウザで開いてもらう")
                     sys.exit(3)
             path, pmids, dois, unresolved = res
-            pmids += dois_to_pmids(dois) if dois else []
+            more, missing = dois_to_pmids(dois) if dois else ([], [])
+            pmids += more
+            unresolved = [*unresolved, *("doi:" + d for d in missing)]
             print(f"[fulltext] {how} → 本文 {path}（grep -n で行番号を確かめて引用に使える）")
-            sys.exit(report(f"PMID {args.target} の本文の参考文献", {p: {"F"} for p in pmids}, args, unresolved))
+            sys.exit(report(f"PMID {args.target} の本文の参考文献", {p: {"F"} for p in pmids}, args, unresolved,
+                            seed=args.target))
     except Exception as e:
+        if isinstance(e, urllib.error.HTTPError):
+            e.close()
         print(f"[error] {e}")
         sys.exit(1)
 

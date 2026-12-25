@@ -57,6 +57,7 @@ from xml.parsers import expat
 # -I で動かすとスクリプトのフォルダが import の道に入らない（3.11 から -I は -P を含む）ため、自分で追加する
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _core  # noqa: E402  宛先の検査・引用の照合など、複数のスクリプトが共有する判定
+import corpus  # noqa: E402  取得の記録（fetch-log.jsonl）の読み取り
 
 # 本文として読める最低の文字数。404 ページや認証の壁は数百〜数千文字に収まる。
 # PDF は英語の論文が多いので高め。HTML は日本語の短い記事を通すため低め
@@ -70,6 +71,7 @@ CJK_RATIO_FOR_PDF = 0.3
 # 韓国語は日本語・中国語と同じく、英語より少ない字数で同じ中身を表せるため
 _CJK = re.compile(r"[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]")
 MAX_BYTES = 40_000_000
+MAX_NAME_BYTES = 200  # 原文の名前の上限。ファイル名は 255 バイトまでの環境が多く、一時ファイルや索引の名前で足す分を残す
 # 保存する原文の改行。Windows の write_text は \n を \r\n に変えるので、同じ原文の写しが
 # OS によってバイトで食い違っていた（2026-10-26 に Windows で試験を回して分かった）。OS によらず LF にそろえる
 SOURCE_NEWLINE = "\n"
@@ -448,13 +450,13 @@ def _download_impl(
                     final_url_out.append(res.geturl())  # 転送をたどった末の URL
                 return body, ctype
         except urllib.error.HTTPError as e:
+            e.close()  # 呼び手は番号と理由だけを使う
             retry_after = _parse_retry_after(e.headers.get("Retry-After") if e.headers else None)
             if e.code not in RETRYABLE_HTTP_STATUS or attempt >= retries:
                 raise
             wait = _retry_wait(attempt, retry_after)
             if wait is None or time.monotonic() + wait >= deadline:
                 raise
-            e.close()
             _sleep(wait)
         except (TimeoutError, urllib.error.URLError) as e:
             if not _is_retryable_url_error(e) or attempt >= retries:
@@ -507,9 +509,15 @@ def pdf_save(url: str, out: Path) -> bool:
     return True
 
 
-# Shift_JIS と名乗るページの多くは実際には Windows の拡張（①・髙 など）を含むので、上位互換の cp932 で読む
+# Shift_JIS と名乗るページの多くは実際には Windows の拡張（①・髙 など）を含むので、上位互換の cp932 で読む。
+# 2 つ書いたものは、この順に試す。iso-8859-1 とその別名は、ブラウザーと同じく cp1252 で先に読む。名乗りのまま
+# 読むと「–」が見えない制御文字になり、5–10 mg が 510 mg に見える
 _CHARSET_ALIASES = {"shift_jis": "cp932", "shift-jis": "cp932", "sjis": "cp932", "x-sjis": "cp932",
-                    "windows-31j": "cp932", "ms_kanji": "cp932"}
+                    "windows-31j": "cp932", "ms_kanji": "cp932",
+                    **dict.fromkeys(("iso-8859-1", "iso8859-1", "iso_8859-1", "latin1", "latin-1", "us-ascii", "ascii"),
+                                    "cp1252 latin-1"),
+                    "euc-jp": "euc_jp euc_jis_2004", "gb2312": "gb2312 gb18030", "gbk": "gbk gb18030",
+                    "euc-kr": "euc_kr cp949", "big5": "big5 big5hkscs"}
 # 名乗りを信じてよい文字コード。文書に使われるものだけに絞る。名乗りはページを書いた他人が決めるので、
 # punycode のように長さの2乗の時間がかかるもの（40MB で何時間も止まる）や、utf-7・unicode_escape の
 # ように文書の文字コードではないものを試させない（2026-10-20 の2回目のレビュー）。
@@ -532,7 +540,7 @@ def _declared_charsets(body: bytes, ctype: str) -> list[str]:
     # meta はファイルの頭に置かれる決まり（HTML 仕様で先頭 1024 バイト以内）。余裕を見て 4096 まで見る
     found += re.findall(rb"<meta[^>]*charset\s*=\s*[\"']?([\w.:-]+)", body[:4096], re.I)
     names = [(n.decode("ascii", "ignore") if isinstance(n, bytes) else n).lower() for n in found]
-    return [_CHARSET_ALIASES.get(n, n) for n in names]
+    return " ".join(_CHARSET_ALIASES.get(n, n) for n in names).split()
 
 
 # 言語タグの先頭（BCP 47）から、その言語の旧来の文字コードの候補。文字コードを名乗らない古いページでも、
@@ -552,7 +560,7 @@ _LANG_CODECS: dict[str, tuple[str, ...]] = {
     "en": ("cp1252", "latin-1"),
     "de": ("cp1252", "latin-1"), "fr": ("cp1252", "latin-1"), "es": ("cp1252", "latin-1"),
     "pt": ("cp1252", "latin-1"), "it": ("cp1252", "latin-1"), "nl": ("cp1252", "latin-1"),
-    "ja": ("cp932", "euc_jp"),
+    "ja": ("cp932", "euc_jp", "euc_jis_2004"),
 }
 # data-lang のような別の属性を検出しないよう、lang の前は英数字・ハイフンでないものに限る（xml:lang は検出する）
 _HTML_LANG = re.compile(rb"<html\b[^>]*?(?<![\w-])lang\s*=\s*[\"']?([A-Za-z0-9_-]+)", re.I)
@@ -587,6 +595,11 @@ def _declared_lang_codecs(body: bytes) -> list[str]:
     return found
 
 
+# 文字コードも言語も名乗らないページで、日中韓の文字コードの当て推量を採るのは、その言語の文に見えるときだけ。
+# cp932 は英語のページの「±」「µ」「×」も半角カナとして読めるので、5.2 ±1.1 µg/kg が 5.2 ｱ1.1 ｵg/kg になる
+_CJK_TEXT = re.compile("[ぁ-ヶ]|[一-鿿]{2}|[가-힣]{2}")
+
+
 def decode_text(body: bytes, ctype: str = "") -> str:
     """本文を、書かれている文字コードで文字にする。
 
@@ -606,31 +619,34 @@ def decode_text(body: bytes, ctype: str = "") -> str:
                 return body.decode(codec)
             except UnicodeError:
                 break
-    candidates = []
+    declared = _declared_charsets(body, ctype)
+    # 傷のあるページは、読めた字（ASCII 以外）が置換文字の何倍あれば採るか。1 バイトの傷で次の候補へ進むと、別の
+    # 文字コードで「読めて」しまい、全体が化けたまま OK になる。UTF-8 が 3 倍なのは、旧来の文字コードの短い和文にも、
+    # UTF-8 と読める並びが 2 倍まで偶然に現れるため。UTF-16・32 は傷があっても漢字の羅列に読めるので除く
+    tolerance = {n: 10 for n in declared[-1:] if not n.startswith("utf")} | {"utf-8": 3, "iso2022_jp": 3}
+    candidates: list[str] = []
+    # ISO-2022-JP は 7 ビットで UTF-8 としても読めてしまうため、漢字に切り替える並び（ESC $ B）があれば先に試す。
     # 言語の名乗りからの候補は、文字コードの名乗りの後ろ・汎用の候補の前。汎用の候補は、名乗りが
     # 何も無いページの最後の手段（gb18030・cp949・cp1252 は前の候補が全部外れたときだけ試す）
-    for name in ["utf-8", *_declared_charsets(body, ctype), *_declared_lang_codecs(body),
-                 "cp932", "euc_jp", "gb18030", "cp949", "cp1252"]:
+    known = [*(["iso2022_jp"] if re.search(rb"\x1b\$[@B]", body) else []), "utf-8", *declared, *_declared_lang_codecs(body)]
+    for name in [*known, "cp932", "euc_jp", "gb18030", "cp949", "cp1252"]:
         try:
-            info = codecs.lookup(name)
+            codec = codecs.lookup(name).name
         except LookupError:  # 知らない名乗り（x-user-defined など）は飛ばす
             continue
-        if info.name not in _DOCUMENT_CODECS:
+        if codec not in _DOCUMENT_CODECS or codec in candidates:
             continue
-        if info.name not in candidates:
-            candidates.append(info.name)
-    for codec in candidates:
-        try:
-            return body.decode(codec)
-        except UnicodeError:
-            continue
-    decoded = []
-    for codec in candidates:
-        try:
-            decoded.append(body.decode(codec, errors="replace"))
-        except UnicodeError:  # idna など、置き換えでも読めない文字コードがある
-            continue
-    return min(decoded, key=lambda t: t.count("�"))
+        candidates.append(codec)
+        with contextlib.suppress(UnicodeError):
+            text = body.decode(codec)
+            if name in known or name == "cp1252" or _CJK_TEXT.search(text):
+                return text
+        if name in tolerance:
+            text = body.decode(codec, errors="replace")
+            bad = text.count("\ufffd")
+            if len(text) - len(text.encode("ascii", "ignore")) - bad >= tolerance[name] * bad:
+                return text
+    return min((body.decode(c, errors="replace") for c in candidates), key=lambda t: t.count("\ufffd"))
 
 
 def mostly_cjk(text: str) -> bool:
@@ -1104,6 +1120,62 @@ def md_link(text: str, href: str) -> str:
     return f"[{text}]({href})"
 
 
+def _raised(parts: list[str], inner: str) -> str:
+    """数字の直後の上付きの数字に「^」を付ける。10<sup>9</sup> と 65.<sup>7</sup> が 109・65.7 に見えるのを防ぐ。"""
+    before = next((p for p in reversed(parts) if p), "")
+    return "^" + inner if re.match(r"[-−–+]?\d", inner) and re.search(r"\d[.,]?\Z", before) else inner
+
+
+class _Grid:
+    """表の行のまとまり（thead・tbody など）で、セルの前に置く文字を決める。HTML と JATS で共用する。
+
+    結合したセルを詰めて並べると、後ろの値が左へずれ、別の列の見出しの下に来る。上の行から続く列（rowspan）は「〃」、
+    横に続く列（colspan）は空で埋める。100 列で止めるのは、細工した colspan で出力を膨らませないため。
+    """
+
+    def __init__(self) -> None:
+        self.until: dict[int, int] = {}  # 列 → その列をふさぐセルが終わる行
+        self.row, self.open = 0, None  # open は、開いているセルの始まり（_TextExtractor が使う）
+        self.next_row()
+
+    def next_row(self) -> None:
+        self.row, self.col, self.fill = self.row + 1, 0, []
+
+    def cell(self, get: Callable[[str], str | None]) -> str:
+        """次のセルを置き、その前に書く文字を返す。get は属性の値を返す関数。"""
+        rows, cols = (int(v) if re.fullmatch("[1-9][0-9]{0,4}", v) else 1
+                      for v in (str(get(name)).strip() for name in ("rowspan", "colspan")))
+        before = " | " if self.col else ""
+        while self.until.get(self.col, 0) > self.row:
+            self.fill.append("〃")
+            self.col += 1
+        before += " | ".join([*self.fill, ""])
+        end = min(self.col + cols, 100)
+        self.until.update(dict.fromkeys(range(self.col, end), self.row + rows))
+        self.fill, self.col = [""] * (end - self.col - 1), max(end, self.col + 1)
+        return before
+
+
+# 数式（MathML）と、その TeX。[^<>] などで次のタグの手前に必ず止まるので、閉じていないタグが並んでも遅くならない
+_MATH = re.compile(r"<math\b(?:(?!<math\b).)*?</math>", re.S | re.I)
+_TEX = re.compile(r"""\balttext\s*=\s*(?:"([^"]*)"|'([^']*)')|<annotation\b[^<>]*>([^<]*)</annotation>""", re.I)
+_POWER = re.compile(r"(<msup\b[^<>]*>\s*<mn\b[^<>]*>[^<]*</mn>)"
+                    r"(?=\s*(?:<mrow\b[^<>]*>\s*)?(?:<mo\b[^<>]*>[^<]*</mo>\s*)?<mn\b)", re.I)
+
+
+def _math_text(m: re.Match) -> str:
+    """数式を1通りの文字にする。画面の部品と TeX の両方を残すと、1482.0±1.0 が 1482.0±\\pm1.0 になる。
+
+    累乗・添字・分数は、部品の文字をつなぐと 10^{-3} が 10−3 に、\\frac{1}{2} が 12 に見えるので、TeX を使う。
+    TeX の無い式は、数の累乗にだけ「^」を付ける。
+    """
+    found = _TEX.search(m[0])
+    tex = next(filter(None, found.groups()), "") if found else ""
+    if re.search(r"[\^_]|\\[a-z]*(?:frac|sqrt|binom)", tex):
+        return tex.replace("<", "&lt;")
+    return _POWER.sub(r"\1^", re.split("<annotation", m[0], maxsplit=1, flags=re.I)[0])
+
+
 class _TextExtractor(HTMLParser):
     """ax が無い環境で、HTML から本文の文字を取り出す。
 
@@ -1117,7 +1189,7 @@ class _TextExtractor(HTMLParser):
     SKIP = {"script", "style", "noscript", "svg", "template", "iframe"}
     BLOCK = {"p", "div", "section", "article", "main", "header", "footer", "nav", "aside",
              "li", "tr", "br", "hr", "pre", "blockquote", "table", "ul", "ol", "dl", "dt", "dd",
-             "figure", "figcaption"}
+             "figure", "figcaption", "thead", "tbody", "tfoot"}
     HEADING = {"h1": "# ", "h2": "## ", "h3": "### ", "h4": "#### ", "h5": "##### ", "h6": "###### "}
 
     def __init__(self, base: str) -> None:
@@ -1129,13 +1201,31 @@ class _TextExtractor(HTMLParser):
         self.link_text: list[str] = []
         self.focus = 0
         self.focus_parts: list[str] = []
+        self.tables: list[_Grid] = []
+        self.sup = self.mute = False
+
+    def feed(self, data: str) -> None:
+        super().feed(_MATH.sub(_math_text, data))
 
     def _emit(self, piece: str) -> None:
         self.parts.append(piece)
         if self.focus:
             self.focus_parts.append(piece)
+        if self.href is not None and piece.isspace():  # リンクの中の段落の境。詰めると「2024」「15件」が「202415件」になる
+            self.link_text.append(piece)
+
+    def _end_cell(self, tag: str) -> None:
+        """表のタグが来たら、開いているセルを 1 行にする。見出しのあるセルと長いセルは、段組みの本文とみて改行を残す。"""
+        if tag[0] == "t" and self.tables and self.tables[-1].open:
+            for parts, start in zip((self.parts, self.focus_parts), self.tables[-1].open):
+                text = "".join(parts[start:]).rstrip()
+                flat = " ".join(text.split())
+                parts[start:] = [text if "\n#" in text or len(flat) > 1000 else flat]
+            self.tables[-1].open = None
 
     def handle_starttag(self, tag, attrs):
+        # ふりがな（rt・rp）は残さない。</rt> は省けるので、次のタグで必ず戻す
+        self.mute, self.sup = tag in ("rt", "rp"), self.sup or tag == "sup"
         if tag in self.SKIP:
             self.skip += 1
         elif self.skip:
@@ -1145,9 +1235,24 @@ class _TextExtractor(HTMLParser):
         elif tag in self.HEADING:
             self._emit("\n\n" + self.HEADING[tag])
         elif tag in self.BLOCK:
+            self._end_cell(tag)
             self._emit("\n")
+            if tag == "table":
+                self.tables.append(_Grid())
+            elif tag == "tr" and self.tables:
+                self.tables[-1].next_row()
+            elif tag[0] == "t" and self.tables:  # thead・tbody・tfoot。結合は、見出しと本体の境をまたがない
+                self.tables[-1] = _Grid()
+        elif tag in ("td", "th") and self.tables:
+            self._end_cell(tag)
+            self._emit(self.tables[-1].cell(dict(attrs).get))  # 区切らないと「1」「25」のセルが「125」になる
+            self.tables[-1].open = len(self.parts), len(self.focus_parts)
+        elif tag in ("del", "s", "strike"):
+            self.handle_data("~~")  # 取り消した値が、続く新しい値とつながるのを防ぐ
         elif tag == "a":
+            self.handle_endtag("a")  # </a> の無いリンクは、次のリンクの始まりで終わる。続く文字を捨てない
             href = (dict(attrs).get("href") or "").strip()
+            self.sup = self.sup or href.startswith("#")  # 上付きの指定が無い文献番号
             if href and not href.startswith("#"):
                 try:
                     self.href = urllib.parse.urljoin(self.base, href)
@@ -1156,6 +1261,7 @@ class _TextExtractor(HTMLParser):
                 self.link_text = []
 
     def handle_endtag(self, tag):
+        self.mute, self.sup = False, self.sup and tag != "sup"
         if tag in self.SKIP:
             self.skip = max(0, self.skip - 1)
         elif self.skip:
@@ -1163,21 +1269,29 @@ class _TextExtractor(HTMLParser):
         elif tag in self.FOCUS:
             self.focus = max(0, self.focus - 1)
         elif tag in self.HEADING or tag in self.BLOCK:
+            self._end_cell(tag)
             self._emit("\n")
+            if tag == "table" and self.tables:
+                self.tables.pop()
+        elif tag in ("del", "s", "strike"):
+            self.handle_data("~~")
         elif tag == "a" and self.href is not None:
             text = " ".join("".join(self.link_text).split())
             self._emit(md_link(text, self.href) if text else "")
             self.href = None
 
     def handle_data(self, data):
-        if self.skip:
+        if self.skip or self.mute:
             return
+        if self.sup and data.strip():
+            data, self.sup = _raised(self.parts if self.href is None else self.link_text, data), False
         if self.href is not None:
             self.link_text.append(data)
         else:
             self._emit(data)
 
     def text(self) -> str:
+        self.handle_endtag("a")
         focused = "".join(self.focus_parts)
         # 中身の薄い <main>（ページの殻だけ）を掴んだときは全体に戻す
         raw = focused if len(focused.strip()) >= MIN_HTML_CHARS else "".join(self.parts)
@@ -1481,15 +1595,28 @@ def pmc_id(url: str) -> str | None:
     return m.group(1).upper() if m else None
 
 
+PUBMED_PATHS = {"pubmed.ncbi.nlm.nih.gov": r"/(\d+)/?", "www.ncbi.nlm.nih.gov": r"/pubmed/(\d+)/?"}
+PUBMED_XML = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&rettype=abstract&retmode=xml&id="
+
+
+def pubmed_id(url: str) -> str | None:
+    """PubMed の1件の画面の URL なら PMID を返す。検索結果などの画面は None。"""
+    p = urllib.parse.urlsplit(url)
+    pattern = PUBMED_PATHS.get((p.hostname or "").lower().rstrip("."))
+    m = re.fullmatch(pattern, p.path) if pattern else None
+    return m[1] if m else None
+
+
 EUROPE_PMC_XML = "https://www.ebi.ac.uk/europepmc/webservices/rest/{}/fullTextXML"
 # 長い論文にも余裕を持たせつつ、小さな XML でメモリや再帰の上限を使い切らせない。
 JATS_MAX_ELEMENTS = 200_000
 JATS_MAX_DEPTH = 200
 _XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
 # 段落の中の飾りや参照。前後に空白を足すと「Smith et al. ( 2020 )」のように崩れるので、そのままつなぐ
+# （i・b・u は PubMed の抄録のタグ）
 _JATS_INLINE = {"italic", "bold", "sup", "sub", "sc", "underline", "monospace", "roman", "strike",
                 "overline", "xref", "ext-link", "uri", "named-content", "styled-content",
-                "inline-formula", "abbrev"}
+                "inline-formula", "abbrev", "i", "b", "u"}
 # 本文の文字ではないもの（図の差し替え用の説明や ID）
 _JATS_SKIP = {"alt-text", "object-id", "graphic", "inline-graphic", "media"}
 # 見出しを持つ入れ物。title が無ければ下の既定の見出しを使う（無いものは見出しなしで中へ）
@@ -1505,8 +1632,11 @@ def _jats_raw(el) -> str:
     parts = [el.text or ""]
     for child in el:
         tag = _local(child.tag)
-        if tag in _JATS_SKIP:
+        if tag in _JATS_SKIP or tag == "table-wrap":  # 段落の中の表は、_jats_blocks が行ごとに書く
             inner = ""
+        elif tag in ("msup", "mfrac") and len(child) == 2:  # つなぐだけだと 10^9 が「10 9」、1/2 が「1 2」になる
+            a, b = ("".join(_jats_raw(part).split()) for part in child)
+            inner = f"{a}^{b}" if tag == "msup" else f"({a})/({b})"
         elif tag == "alternatives":
             # 同じ式が TeX・MathML・画像で並ぶ。読める TeX を1つだけ残す
             kids = list(child)
@@ -1517,6 +1647,10 @@ def _jats_raw(el) -> str:
             href = child.get(_XLINK_HREF)
             if tag in ("ext-link", "uri") and href and href != inner:
                 inner = md_link(inner, href)
+            elif tag in ("sup", "xref"):
+                inner = _raised(parts, inner)
+            elif tag == "strike":
+                inner = f"~~{inner}~~"
         parts.append(inner if tag in _JATS_INLINE else f" {inner} ")
         parts.append(child.tail or "")
     return "".join(parts)
@@ -1527,7 +1661,7 @@ def _jats_flat(el) -> str:
     if el is None:
         return ""
     text = " ".join(_jats_raw(el).split())
-    return re.sub(r"([(\[])\s+", r"\1", re.sub(r"\s+([,.;:)\]])", r"\1", text))
+    return re.sub(r"([(\[])\s+", r"\1", re.sub(r"\s+([,;:)\]]|\.(?!\d))", r"\1", text))
 
 
 def _jats_blocks(el, level: int, out: list[str]) -> None:
@@ -1542,19 +1676,23 @@ def _jats_blocks(el, level: int, out: list[str]) -> None:
             if title:
                 out += ["", "#" * min(level, 6) + " " + " ".join(filter(None, [label, title])), ""]
             _jats_blocks(child, level + 1 if title else level, out)
-        elif tag in ("p", "disp-formula", "disp-quote", "def-item", "fn", "statement"):
-            line = _jats_flat(child)
-            if line:
+        elif tag in ("p", "disp-formula", "disp-quote", "def-item", "fn", "statement", "list"):
+            if tag == "list":
+                out += ["- " + _jats_flat(item) for item in child if _local(item.tag) == "list-item"]
+            elif line := _jats_flat(child):
                 out.append(line)
-        elif tag in ("list",):
-            out += ["- " + _jats_flat(item) for item in child if _local(item.tag) == "list-item"]
+            _jats_blocks([t for t in child.iter() if _local(t.tag) == "table-wrap"], level, out)
         elif tag in ("fig", "table-wrap", "supplementary-material"):
             label = _jats_flat(child.find("label")) or {"fig": "図", "table-wrap": "表"}.get(tag, "補足")
             caption = _jats_flat(child.find("caption"))
             out.append(f"[{label}] {caption}".rstrip())
+            grid = _Grid()
             for row in child.iter():
-                if _local(row.tag) == "tr":
-                    out.append(" | ".join(_jats_flat(cell) for cell in row))
+                if _local(row.tag) in ("table", "thead", "tbody", "tfoot"):
+                    grid = _Grid()
+                elif _local(row.tag) == "tr":
+                    grid.next_row()
+                    out.append("".join(grid.cell(cell.get) + _jats_flat(cell) for cell in row))
             for foot in child.findall("table-wrap-foot"):
                 _jats_blocks(foot, level, out)
         elif tag == "ref":
@@ -1570,12 +1708,8 @@ def _jats_blocks(el, level: int, out: list[str]) -> None:
             _jats_blocks(child, level, out)  # body・back・fn-group・notes などはそのまま中へ
 
 
-def jats_to_md(xml: bytes, url: str, xml_url: str, *, expected_doi: str | None = None) -> str:
-    """Europe PMC の全文 XML（JATS）を、見出し・段落ごとの行にした markdown にする。要約はしない。
-
-    XML をそのまま文字にすると、雑誌名・ID・著者が区切りなく1行目につながって読めなかった
-    （2026-10-19 の試しで Dully 2021 など）。題名と書誌は頭の数行にまとめ、本文は行番号で指せる形にする。
-    """
+def _xml_root(xml: bytes) -> ET.Element:
+    """外から届いた XML を、実体の宣言と大きさを調べてから木にする。"""
     def refuse_entity(*args):
         raise ValueError("XML が ENTITY を宣言している")
 
@@ -1598,7 +1732,58 @@ def jats_to_md(xml: bytes, url: str, xml_url: str, *, expected_doi: str | None =
     parser.EntityDeclHandler = parser.ExternalEntityRefHandler = refuse_entity
     parser.StartElementHandler, parser.EndElementHandler = start, end
     parser.Parse(xml, True)
-    root = ET.fromstring(xml)
+    return ET.fromstring(xml)
+
+
+def pubmed_to_md(xml: bytes, url: str, xml_url: str) -> str:
+    """PubMed の1件の XML を、書誌・撤回や訂正の知らせ・抄録の markdown にする。論文の本文は入らない。
+
+    画面は、プログラムには確認ページだけを返すことがある（2026-12-25）。NCBI は文字の形でも配っているが、
+    上付きがつながって 50×10^9/L が 50×109/L になるので、XML から作る。
+    """
+    pmid = pubmed_id(url)
+    entry = next((e for e in _xml_root(xml) if e.findtext("*/PMID") == pmid), None)
+    if entry is None:
+        raise ValueError("この番号の記録が無い")
+
+    def first(*paths: str) -> str:
+        return next((t for path in paths if (t := _jats_flat(entry.find(path)))), "")
+
+    def each(tag: str) -> list[str]:
+        return [_jats_flat(e) for e in entry.iter(tag)]
+
+    journal = "*/Article/Journal/"
+    volume, issue, pages = map(first, (journal + "JournalIssue/Volume", journal + "JournalIssue/Issue",
+                                       "*/Article/Pagination/MedlinePgn"))
+    doi, pmc = (first(f"*/ArticleIdList/ArticleId[@IdType='{kind}']") for kind in ("doi", "pmc"))
+    out = [f"# {first('*/Article/ArticleTitle', '*/ArticleTitle', '*/Book/BookTitle') or url}", "", url,
+           f"本文: 無い。NCBI の XML（{xml_url}）の書誌と抄録だけ",
+           " / ".join(filter(None, [first(journal + "ISOAbbreviation", journal + "Title", "*/Book/BookTitle"),
+                                    first(journal + "JournalIssue/PubDate", "*/Book/PubDate"),
+                                    volume + (issue and f"({issue})") + (pages and f":{pages}"),
+                                    doi and f"https://doi.org/{doi}", pmc, f"PMID: {pmid}"]))]
+    for note in entry.iter("CommentsCorrections"):  # RetractionIn・ExpressionOfConcernIn・ErratumIn など
+        out.append(f"{note.get('RefType')}: {_jats_flat(note.find('RefSource'))} PMID: {note.findtext('PMID') or '不明'}")
+    authors = [" ".join(filter(None, (_jats_flat(a.find(k)) for k in ("ForeName", "LastName", "CollectiveName"))))
+               for group in entry.iter("AuthorList") if group.get("Type") != "editors" for a in group]
+    rows = {"原題": each("VernacularTitle"), "著者": authors, "文献の種類": each("PublicationType"),
+            "キーワード": each("Keyword"), "MeSH": each("DescriptorName"), "研究費": each("Grant"),
+            "利益相反": each("CoiStatement")}
+    out += [f"{name}: {'; '.join(values)}" for name, values in rows.items() if values]
+    for part in entry.iter():
+        if part.tag in ("Abstract", "OtherAbstract"):
+            out += ["", " ".join(filter(None, ["## Abstract", part.get("Language")])), ""]
+            out += [": ".join(filter(None, [line.get("Label"), _jats_flat(line)])) for line in part]
+    return "\n".join(out).strip() + "\n"
+
+
+def jats_to_md(xml: bytes, url: str, xml_url: str, *, expected_doi: str | None = None) -> str:
+    """Europe PMC の全文 XML（JATS）を、見出し・段落ごとの行にした markdown にする。要約はしない。
+
+    XML をそのまま文字にすると、雑誌名・ID・著者が区切りなく1行目につながって読めなかった
+    （2026-10-19 の試しで Dully 2021 など）。題名と書誌は頭の数行にまとめ、本文は行番号で指せる形にする。
+    """
+    root = _xml_root(xml)
     meta = root.find("front/article-meta")
     if meta is None:
         meta = ET.Element("article-meta")
@@ -1633,8 +1818,9 @@ def jats_to_md(xml: bytes, url: str, xml_url: str, *, expected_doi: str | None =
         out.append("キーワード: " + ", ".join(keywords))
     # 要旨は article-meta の中にあるので、見出しつきの節として本文・巻末と同じ流れに乗せる
     parts = ET.Element("article")
+    # 著者原稿などは、図表を本文の外の floats-group にまとめている。読まないと、表の値がすべて黙って消える
     parts.extend([*meta.findall("abstract"), *meta.findall("trans-abstract"),
-                  *(n for n in (root.find("body"), root.find("back")) if n is not None)])
+                  *(n for n in map(root.find, ("body", "floats-group", "back")) if n is not None)])
     _jats_blocks(parts, 2, out)
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() + "\n"
 
@@ -1658,14 +1844,68 @@ def first_line(text: str) -> str:
     return ""
 
 
-def save_verified(saved: Path, kept: Path, destination: Path, *, extras: tuple[Path, ...] = ()) -> Path:
-    """検査済みの原文を移し、途中で失敗したら保存済みの原文を戻す。
+# recorded_save の中で、まだロックを取っていないあいだだけ、そのロックを閉じる入れ物が入る
+_save_scope: contextlib.ExitStack | None = None
+
+
+@contextlib.contextmanager
+def recorded_save():
+    """中で原文を保存したときのロックを、取得の記録を書き終えるまで持つ。
+
+    同じ名前の 2 つを同時に保存すると、どちらも相手の記録が無いうちに _refuse_taken_name を通り、片方の原文が消えるため。
+    """
+    global _save_scope
+    with contextlib.ExitStack() as _save_scope:
+        try:
+            yield
+        finally:
+            _save_scope = None
+
+
+def _lock_sources(destination: Path) -> None:
+    """ほかの処理が同じ置き場で保存と記録を終えるまで待ち、recorded_save を抜けるまでロックを持つ。"""
+    global _save_scope
+    if _save_scope is None or destination.name != "sources":
+        return
+    scope, _save_scope = _save_scope, None  # 同じ処理の中で取り直すと、自分を待って止まる
+    try:
+        scope.enter_context(_core.topic_lock(destination.parent / ".sources.lock"))
+    except TimeoutError:
+        raise
+    except OSError as e:  # ロックを使えない置き場でも、取得は続ける
+        print(f"警告: 同じ名前の原文を同時に保存しないためのロックを使えない（{type(e).__name__}: {clean(str(e))}）", file=sys.stderr)
+
+
+def _refuse_taken_name(saved: Path, kept: Path, destination: Path, url: str) -> None:
+    """別の資料の原文を上書きする前に、FileExistsError で止める。消えた原文を引用した事実は、もう確かめられないため。
+
+    持ち主は corpus.py と同じく、そのファイルを最後に OK にした記録の URL。同じ URL の取り直しと、中身が同じもの
+    （URL の訂正）は通す。記録の無い原文は、持ち主が分からないので通す。
+    """
+    rows: list[dict] = []
+    if (destination.name == "sources" and (destination / kept.name).is_file()
+            and file_sha256(saved) != file_sha256(destination / saved.name)):
+        with contextlib.suppress(OSError, ValueError):  # 読めない記録は、無いものとして扱う
+            rows = corpus.load_fetch_log(destination.parent)[0]
+    # Mac と Windows は、大文字と小文字や濁点の表し方だけが違う名前を、同じファイルとして扱う
+    names = [unicodedata.normalize("NFC", str(n)).casefold() for n in (kept.name, *(r.get("file") for r in rows))]
+    owners = [str(r.get("url") or "") for r, n in zip(rows, names[1:]) if r.get("status") == "OK" and n == names[0]]
+    key = _core.normalize_url_key(url, strict=False) if owners else ""
+    if owners and (not key or key != _core.normalize_url_key(owners[-1], strict=False)):
+        raise FileExistsError(f"この名前は別の原文（{clean(owners[-1])[:200] or 'URL の記録なし'}）が使っている。"
+                              "上書きを避けたので、別の名前を付けて実行し直す")
+
+
+def save_verified(saved: Path, kept: Path, destination: Path, url: str, *, extras: tuple[Path, ...] = ()) -> Path:
+    """検査済みの原文を移し、途中で失敗したら保存済みの原文を戻す。url は依頼された URL（無ければ空）。
 
     extras は原文と一緒に動かす付属のファイル（PDF のページ索引 <名前>.pages.json）。
     PDF を保存するのに extras へ索引が無いときは、保存先に残っている同じ名前の古い索引を消す。
     新しい PDF に古い索引が残ると、ページの行がずれた索引が新しい本文を指してしまうため。
     索引も、PDF と本文と同じく全部退避してから移し、途中で失敗したら戻す。
     """
+    _lock_sources(destination)
+    _refuse_taken_name(saved, kept, destination, url)
     files = [saved, kept] if saved != kept else [kept]
     files += [e for e in extras if e not in files]
     files = [p for p in files if p.parent != destination]
@@ -1720,6 +1960,7 @@ def valid_source_name(name: str) -> bool:
     """
     device = name.split(".", 1)[0].rstrip(" ").upper()
     return (bool(name.strip(" .")) and name == name.rstrip(" .")
+            and len(name.encode("utf-8", "surrogatepass")) <= MAX_NAME_BYTES
             and not any(c in name for c in "/\\:<>\"|?*")
             and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in name)
             and not re.search(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]", name)
@@ -1837,9 +2078,14 @@ def extract_doi(url: str) -> str | None:
     return norm or None
 
 
+# 同じ論文の写しの版（OpenAlex の表記）を、選ぶ順に並べたもの。値は、出版版でない写しを保存したときの説明
+_OA_VERSIONS = {"publishedVersion": "", "acceptedVersion": "出版版ではなく査読後の著者原稿",
+                "": "出版版か分からない写し", "submittedVersion": "出版版ではなく査読前の投稿版"}
+
+
 def _oa_candidates_from_europepmc(
     doi: str | None, pmcid: str | None, *, skip_jats_pmcid: str | None = None
-) -> tuple[list[tuple[str, str, str]], str | None]:
+) -> tuple[list[tuple[str, str, str, str]], str | None]:
     """Europe PMC 検索 API から、DOI か PMCID が完全一致する OA 候補だけを返す。"""
     query = f'DOI:"{doi}"' if doi else f"PMCID:{pmcid}" if pmcid else ""
     if not query:
@@ -1853,7 +2099,7 @@ def _oa_candidates_from_europepmc(
         return [], doi
     results = (data.get("resultList") or {}).get("result") or []
     discovered_doi = doi
-    candidates: list[tuple[str, str, str]] = []
+    candidates: list[tuple[str, str, str, str]] = []
     for item in results:
         if not isinstance(item, dict):
             continue
@@ -1866,11 +2112,11 @@ def _oa_candidates_from_europepmc(
             continue
         if not discovered_doi and item_doi:
             discovered_doi = item_doi
+        version = "acceptedVersion" if item.get("authMan") == "Y" else "publishedVersion"
         if item.get("isOpenAccess") == "Y" and re.fullmatch(r"PMC\d+", item_pmcid):
             if not skip_jats_pmcid or item_pmcid != skip_jats_pmcid.upper():
-                candidates.append(("jats", EUROPE_PMC_XML.format(item_pmcid), "oa-europepmc-xml"))
+                candidates.append(("jats", EUROPE_PMC_XML.format(item_pmcid), "oa-europepmc-xml", version))
         ft_list = ((item.get("fullTextUrlList") or {}).get("fullTextUrl")) or []
-        pdfs, htmls = [], []
         for entry in ft_list:
             if not isinstance(entry, dict) or entry.get("availabilityCode") != "OA":
                 continue
@@ -1878,17 +2124,14 @@ def _oa_candidates_from_europepmc(
             if not cand_url:
                 continue
             style = str(entry.get("documentStyle") or "").lower()
-            if style == "pdf":
-                pdfs.append(("pdf", cand_url, "oa-europepmc-pdf"))
-            elif style == "html":
-                htmls.append(("html", cand_url, "oa-europepmc-html"))
-        candidates.extend(pdfs)
-        candidates.extend(htmls)
+            if style in ("pdf", "html"):
+                known = version if entry.get("site") in ("Europe_PMC", "PubMedCentral") else ""
+                candidates.append((style, cand_url, f"oa-europepmc-{style}", known))
         break
     return candidates, discovered_doi
 
 
-def _oa_candidates_from_openalex(doi: str, original_url: str) -> list[tuple[str, str, str]]:
+def _oa_candidates_from_openalex(doi: str, original_url: str) -> list[tuple[str, str, str, str]]:
     """OpenAlex Works API から、DOI が完全一致する OA 候補だけを返す。"""
     api_url = OPENALEX_WORK.format(urllib.parse.quote(doi, safe="/"))
     try:
@@ -1901,8 +2144,7 @@ def _oa_candidates_from_openalex(doi: str, original_url: str) -> list[tuple[str,
     if normalize_doi(str(work.get("doi") or "")) != doi:
         return []
     orig_host = (urllib.parse.urlsplit(original_url).hostname or "").lower().rstrip(".")
-    pdfs: list[tuple[str, str, str]] = []
-    landings: list[tuple[str, str, str]] = []
+    candidates: list[tuple[str, str, str, str]] = []
     locations = []
     best = work.get("best_oa_location")
     if isinstance(best, dict):
@@ -1913,16 +2155,17 @@ def _oa_candidates_from_openalex(doi: str, original_url: str) -> list[tuple[str,
     for loc in locations:
         if not loc.get("is_oa"):
             continue
+        version = v if (v := str(loc.get("version") or "")) in _OA_VERSIONS else ""
         pdf_url = str(loc.get("pdf_url") or "").strip()
         if pdf_url:
-            pdfs.append(("pdf", pdf_url, "oa-openalex-pdf"))
+            candidates.append(("pdf", pdf_url, "oa-openalex-pdf", version))
         landing = str(loc.get("landing_page_url") or "").strip()
         if landing:
             land_host = (urllib.parse.urlsplit(landing).hostname or "").lower().rstrip(".")
             # 元と同じ出版社の着地ページへ戻しても 403/壁を繰り返すだけのため別ホストのリポジトリだけ試す。
             if land_host and land_host != orig_host:
-                landings.append(("html", landing, "oa-openalex-oa"))
-    return pdfs + landings
+                candidates.append(("html", landing, "oa-openalex-oa", version))
+    return candidates
 
 
 def content_problem(
@@ -2193,7 +2436,7 @@ def _try_hal_document(
     if prob_kind is not None:
         _discard(saved, kept)
         return None
-    final = save_verified(saved, kept, destination, extras=_pdf_page_extras(saved, kept, text, meta))
+    final = save_verified(saved, kept, destination, original_url, extras=_pdf_page_extras(saved, kept, text, meta))
     if meta is not None:
         meta["via"] = "hal-document"
         meta["resolved_url"] = doc_url
@@ -2219,9 +2462,11 @@ def _try_oa_fallback(
     seen = {original_url}
     if skip_jats_pmcid:
         seen.add(EUROPE_PMC_XML.format(skip_jats_pmcid.upper()))
-    ordered: list[tuple[str, str, str]] = []
-    for item in (*epmc_cands, *oa_cands):
-        _, cand_url, _ = item
+    ordered: list[tuple[str, str, str, str]] = []
+    # 投稿版は数値が出版版と違うことがあるので最後。着地ページは要旨だけのことがあるので、本文のファイルの後ろに置く
+    for item in sorted((*epmc_cands, *oa_cands), key=lambda c: (
+            c[3] == "submittedVersion", c[0] == "html", list(_OA_VERSIONS).index(c[3]))):
+        cand_url = item[1]
         if cand_url in seen or url_problem(cand_url):
             continue
         seen.add(cand_url)
@@ -2229,9 +2474,10 @@ def _try_oa_fallback(
         if len(ordered) >= MAX_OA_CANDIDATES:
             break
 
-    for kind, cand_url, via_label in ordered:
+    for kind, cand_url, via_label, version in ordered:
+        finals = [cand_url]
         try:
-            body, ctype = download(cand_url)
+            body, ctype = download(cand_url, final_url_out=finals)
         except Exception:
             continue
         if not body.strip():
@@ -2257,7 +2503,7 @@ def _try_oa_fallback(
                     text, _ = ocr_if_longer(saved, text)
             elif "html" in ctype_low or body.lstrip()[:1] == b"<":
                 kept = saved = sources / f"{name}.md"
-                text = html_to_md(cand_url, kept, body, ctype)
+                text = html_to_md(finals[-1], kept, body, ctype)
             else:
                 continue
         except Exception:
@@ -2268,10 +2514,14 @@ def _try_oa_fallback(
         if prob_kind is None and saved is not None and kept is not None:
             if not is_pdf and meta is not None:
                 meta.pop("pdf_state", None)  # 最初の PDF が使えず、別の形式で取れた
-            final = save_verified(saved, kept, destination, extras=_pdf_page_extras(saved, kept, text, meta))
+            final = save_verified(saved, kept, destination, original_url,
+                                  extras=_pdf_page_extras(saved, kept, text, meta))
             if meta is not None:
                 meta["via"] = via_label
                 meta["resolved_url"] = cand_url
+            if _OA_VERSIONS[version]:
+                print(f"注意: {name}に保存したのは{_OA_VERSIONS[version]}（{clean(cand_url)[:200]}）。"
+                      "数値は出版版で確かめる", file=sys.stderr)
             print(f"OK\t{name}\t{final}\t{len(text)}\t{first_line(text)}")
             return 0
         _discard(saved, kept)
@@ -2384,7 +2634,7 @@ def _try_wayback_fallback(
         if meta is not None and not is_pdf:
             meta.pop("pdf_state", None)
         return None
-    final = save_verified(saved, kept, destination, extras=_pdf_page_extras(saved, kept, text, meta))
+    final = save_verified(saved, kept, destination, original_url, extras=_pdf_page_extras(saved, kept, text, meta))
     if meta is not None:
         meta["via"] = "wayback"
         meta["resolved_url"] = snap_url
@@ -2408,7 +2658,7 @@ def fetch_source(
     allow_wayback が真で、本体が HTTP 404・410 だったときだけ、Internet Archive の保存版を取り直す。
     """
     if not valid_source_name(name):
-        print(f"FAIL\t{name!r}\t原文の名前は単一のファイル名にする")
+        print(f"FAIL\t{name!r}\t原文の名前は{MAX_NAME_BYTES}バイト以内の単一のファイル名にする")
         return 1
     # file:// や手元の宛先を渡すと、urllib が手元のファイルやサービスの中身を sources/ に写してしまう。
     # ax と yt-dlp に渡す前にもここで止める（両者がたどる転送の先までは見られない）
@@ -2430,35 +2680,40 @@ def fetch_source(
             kept.unlink(missing_ok=True)
             print(f"FAIL\t{name}\t字幕が無いか短すぎる（{len(body)}文字）")
             return 1
-        kept = save_verified(kept, kept, destination)
+        kept = save_verified(kept, kept, destination, url)
         print(f"OK\t{name}\t{kept}\t{len(body)}\t{first_line(body)}")
         return 0
 
-    pmc = pmc_id(url)
-    if pmc:
+    pmc, pmid = pmc_id(url), pubmed_id(url)
+    if pmc or pmid:
         # PMC の記事ページは urllib には captcha を返す（2026-10-19）。同じ本文を Europe PMC が
-        # 公開の API で全文 XML として配っているので、そちらを正規の別ルートとして取る
-        xml_url = EUROPE_PMC_XML.format(pmc)
+        # 公開の API で全文 XML として配っているので、そちらを正規の別ルートとして取る。PubMed の画面も同じ
+        xml_url = EUROPE_PMC_XML.format(pmc) if pmc else PUBMED_XML + pmid
         try:
-            text = jats_to_md(download(xml_url)[0], url, xml_url)
+            text = (jats_to_md if pmc else pubmed_to_md)(download(xml_url)[0], url, xml_url)
         except Exception as e:  # 全文が無い（OA でない）と 404/500 などが返る。XML が壊れていても同じく取れない
-            if allow_fallback:
+            if pmc and allow_fallback:
                 oa_res = _try_oa_fallback(sources, name, url, destination, pmcid=pmc,
                                           skip_jats_pmcid=pmc, meta=meta)
                 if oa_res == 0:
                     return 0
-            print(f"FAIL\t{name}\tEurope PMC に全文 XML が無い（{type(e).__name__}: {clean(str(e))}）。"
-                  "PMC は captcha なので、ブラウザで開いてもらう候補")
+            reason = f"（{type(e).__name__}: {clean(str(e))}）"
+            print(f"FAIL\t{name}\t" + (f"Europe PMC に全文 XML が無い{reason}。PMC は captcha なので、ブラウザで開いてもらう候補"
+                                      if pmc else f"NCBI から PubMed の記録を取れない{reason}"))
             return 1
-        if _LAST_RETRIED and meta is not None:
-            meta["via"] = "retry"
+        if meta is not None:
+            meta["resolved_url"] = xml_url
+            if _LAST_RETRIED:
+                meta["via"] = "retry"
         kept = saved = sources / f"{name}.md"
         kept.write_text(text, encoding="utf-8", newline=SOURCE_NEWLINE)
-        return verify_and_save(name, text, saved, kept, destination)
+        # 訂正や手紙の記録は、番号まで合っていても短い
+        return verify_and_save(name, text, saved, kept, destination, url=url, short_ok=bool(pmid))
 
     doi = extract_doi(url)
+    finals = [url]  # 末尾は転送をたどった末の URL。ページ内の相対リンクは、そこを基準にする
     try:
-        body, ctype = download(url)
+        body, ctype = download(url, final_url_out=finals)
     except Exception as e:  # HTTP エラーも接続失敗も、呼び手にとっては同じ「取れない」
         # 404 はページが無いため /document も無い。壁や確認画面の 403 などのときだけ PDF を取り直す
         not_found = isinstance(e, urllib.error.HTTPError) and e.code == 404
@@ -2505,9 +2760,9 @@ def fetch_source(
         kept.write_text(text, encoding="utf-8", newline=SOURCE_NEWLINE)
     elif "html" in ctype or body.lstrip()[:1] == b"<":
         kept = sources / f"{name}.md"
-        text = html_to_md(url, kept, body, ctype)
+        text = html_to_md(finals[-1], kept, body, ctype)
         saved = kept
-        html_images = _inspect_response_images(body, ctype, url)
+        html_images = _inspect_response_images(body, ctype, finals[-1])
         # HAL は、ブラウザの名乗りには閲覧用の HTML を、それ以外の名乗りには PDF 本体を返す。
         # 前は ax の取り直しで PDF を受け取っていた。いまは名乗りを変えて自分で頼み直す。
         # ax を使っていたころと同じく、HTML のページには2回頼むことになる
@@ -2572,7 +2827,7 @@ def fetch_source(
             _discard(saved, kept)
             return 0
 
-    return verify_and_save(name, text, saved, kept, destination, ocr_note, html_images=html_images, meta=meta)
+    return verify_and_save(name, text, saved, kept, destination, ocr_note, url=url, html_images=html_images, meta=meta)
 
 
 def verify_and_save(
@@ -2583,6 +2838,7 @@ def verify_and_save(
     destination: Path,
     ocr_note: str = "",
     *,
+    url: str,
     short_ok: bool = False,
     html_images: dict | None = None,
     meta: dict | None = None,
@@ -2612,7 +2868,7 @@ def verify_and_save(
         print(f"FAIL\t{name}\t{reason}")
         return 1
 
-    kept = save_verified(saved, kept, destination, extras=_pdf_page_extras(saved, kept, text, meta))
+    kept = save_verified(saved, kept, destination, url, extras=_pdf_page_extras(saved, kept, text, meta))
     print(f"OK\t{name}\t{kept}\t{len(text)}\t{first_line(text)}")
     return 0
 
@@ -2671,6 +2927,7 @@ def _parse_args(argv: list[str]) -> FetchArgs | None:
     return FetchArgs(Path(positional[0]), positional[1], positional[2], allow_fallback, origin, published, wayback)
 
 
+@recorded_save()
 def main() -> int:
     try:
         parsed = _parse_args(sys.argv[1:])
@@ -2683,8 +2940,9 @@ def main() -> int:
         return 2
     sources, name, url, allow_fallback, origin, published = parsed[:6]
     wayback = parsed.wayback
+    name = unicodedata.normalize("NFC", name)  # Mac のファイル名から写した「が」は 2 文字で、同じ名前として引けない
     if not valid_source_name(name):
-        print(f"FAIL\t{name!r}\t原文の名前は単一のファイル名にする")
+        print(f"FAIL\t{name!r}\t原文の名前は{MAX_NAME_BYTES}バイト以内の単一のファイル名にする")
         return 1
     sources.mkdir(parents=True, exist_ok=True)
     # 変換や FAIL の後始末は一時置き場だけで行う。同名の原文を検査前に上書きしない。
@@ -2698,6 +2956,9 @@ def main() -> int:
                 contextlib.redirect_stdout(buf):
             code = fetch_source(Path(tmp), name, url, sources,
                                 allow_fallback=allow_fallback, allow_wayback=wayback, meta=meta)
+    except (FileExistsError, TimeoutError) as e:
+        buf.write(f"FAIL\t{name}\t{e}\n")
+        code = 1
     finally:
         sys.stdout.write(buf.getvalue())
     if meta.get("via") == "wayback" and origin is None:

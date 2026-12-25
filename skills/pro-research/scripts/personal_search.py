@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _core
 import fetch
 
+NAME_ONLY = (".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt")  # found by name, contents are not read
 def norm(text):
     return unicodedata.normalize("NFKC", text).casefold()
 
@@ -26,7 +27,18 @@ def stub(path):
 
 
 def layer():
-    return dict(available=False, hits=[], not_local_count=0, unreadable_count=0, searched=0)
+    return dict(available=False, hits=[], not_local_count=0, unreadable_count=0, name_only_count=0, searched=0)
+
+
+def read_local(path):
+    data = path.read_bytes()
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = fetch.decode_text(data)
+        if "\ufffd" in text:
+            raise UnicodeError(path.name) from None
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def safe_path(path, root):
@@ -52,12 +64,16 @@ def scan(root, queries, work, seen):
                          and safe_path(base/d, root) and (base/d).resolve() != work)
         for name in sorted(names):
             path = base / name
-            if name.startswith(".") or path.suffix.lower() not in {".md", ".txt", ".csv", ".tsv", ".html", ".htm", ".json", ".yaml", ".yml"}:
+            unreadable = path.suffix.lower() in (*NAME_ONLY, ".gdoc", ".gsheet", ".gslides")
+            if name.startswith(".") or not unreadable and path.suffix.lower() not in {".md", ".txt", ".csv", ".tsv", ".html", ".htm", ".json", ".yaml", ".yml"}:
                 continue
             try:
                 if path in seen or not safe_path(path, root) or not path.is_file():
                     continue
                 seen.add(path)
+                if unreadable:
+                    result["unreadable_count"] += 1
+                    continue
                 if stub(path):
                     result["not_local_count"] += 1
                     continue
@@ -65,7 +81,7 @@ def scan(root, queries, work, seen):
                     result["unreadable_count"] += 1
                     continue
                 rel = path.relative_to(root).as_posix()
-                body = norm(rel + "\n" + path.read_text(encoding="utf-8-sig"))
+                body = norm(rel + "\n" + read_local(path))
             except (OSError, UnicodeError) as error:
                 failed(error)
                 continue
@@ -108,12 +124,14 @@ def archive(work, layers, roots, limit):
     dest = work / "sources"
     if dest.is_symlink():
         raise ValueError("保存先がリンクです")
-    for _, key, rel in sorted(candidates)[:limit]:
+    for _, key, rel in sorted(candidates):
+        if len(saved) >= limit:
+            break
         path = roots[key] / rel
         try:
             if path.is_symlink() or not path.resolve().is_relative_to(roots[key].resolve()) or stub(path):
                 continue
-            body = path.read_text(encoding="utf-8-sig")
+            body = read_local(path)
         except (OSError, UnicodeError):
             layers[key]["unreadable_count"] += 1
             continue
@@ -143,6 +161,11 @@ def main():
     result = search(args, work)
     path = work / "personal-search.json"
     _core.atomic_write_json(path, result)
+    for key, item in result["layers"].items():
+        if item["unreadable_count"]:
+            print(f"警告：{key}に読めない資料が{item['unreadable_count']}件あります。一致なしとは扱わないでください", file=sys.stderr)
+        if item["name_only_count"]:
+            print(f"注意：{key}のPDFとOffice文書{item['name_only_count']}件は、本文を読まず名前だけを照合しました", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else path)
 
 

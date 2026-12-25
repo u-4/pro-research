@@ -391,9 +391,9 @@ def _raise_state(states: dict[str, dict], url: object, state: str, evidence: str
     node["forged_claim_rejected"] = node["forged_claim_rejected"] or forged
 
 
-def _apply_queries(topic: Path, states: dict[str, dict]) -> None:
+def _apply_queries(topic: Path, states: dict[str, dict]) -> int:
     """検索の記録（queries.jsonl）の hits[].url と also[] を candidate にする。"""
-    records, _ = _read_jsonl(topic, QUERIES_FILE)
+    records, malformed = _read_jsonl(topic, QUERIES_FILE)
     for record in records:
         for hit in record.get("hits") if isinstance(record.get("hits"), list) else []:
             if not isinstance(hit, dict):
@@ -401,6 +401,7 @@ def _apply_queries(topic: Path, states: dict[str, dict]) -> None:
             _raise_state(states, hit.get("url"), "candidate", "queries")
             for alt in hit.get("also") if isinstance(hit.get("also"), list) else []:
                 _raise_state(states, alt, "candidate", "queries")
+    return len(malformed)
 
 
 def _worker_state(node: dict) -> tuple[str, bool]:
@@ -439,15 +440,16 @@ def _apply_jobs(topic: Path, states: dict[str, dict]) -> int:
     return forged_total
 
 
-def _apply_fetch_log(topic: Path, states: dict[str, dict]) -> None:
+def _apply_fetch_log(topic: Path, states: dict[str, dict]) -> int:
     """取得の記録と実ファイルから、Core 専用の状態（fetch_attempted・saved_verified）を決める。"""
-    records, _ = load_fetch_log(topic)
-    merged, _ = _collapse_log(records)
+    records, malformed = load_fetch_log(topic)
+    merged, bad = _collapse_log(records)
     root = _sources_root(topic)
     for entry in merged:
         saved = _entry_saved_file(root, entry) is not None
         _raise_state(states, entry["url"], "saved_verified" if saved else "fetch_attempted",
                      "fetch-log", name=entry["name"])
+    return len(malformed) + len(bad)
 
 
 def resolve_url_states(topic: Path) -> dict:
@@ -457,16 +459,16 @@ def resolve_url_states(topic: Path) -> dict:
     ワーカーの返答は candidate・opened_unverified までしか上げられない。
     """
     states: dict[str, dict] = {}
-    _apply_queries(topic, states)
+    broken = _apply_queries(topic, states)
     forged_total = _apply_jobs(topic, states)
-    _apply_fetch_log(topic, states)
+    broken += _apply_fetch_log(topic, states)
     counts = {state: 0 for state in _core.URL_STATES}
     for node in states.values():
         node["evidence"].sort()
         node["names"].sort()
         counts[node["state"]] += 1
     return {"schema_version": SCHEMA_VERSION, "states": dict(sorted(states.items())),
-            "counts": counts, "forged_claims_count": forged_total}
+            "counts": counts, "forged_claims_count": forged_total, "malformed_log_lines": broken}
 
 
 # ---------------------------------------------------------------------------
@@ -486,6 +488,8 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(sys.argv[1:] if argv is None else argv)
     try:
+        if not args.topic.is_dir():
+            raise ValueError(f"調べもののフォルダが無い: {args.topic}")
         if args.command == "rebuild":
             result = rebuild_corpus(args.topic)
             if args.json:
@@ -500,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             print("\t".join(f"{k}={v}" for k, v in result["counts"].items())
-                  + f"\tforged={result['forged_claims_count']}")
+                  + f"\tforged={result['forged_claims_count']}\t壊れた記録{result['malformed_log_lines']}")
         return 0
     except (ValueError, OSError) as e:
         print(f"失敗: {type(e).__name__}: {e}", file=sys.stderr)
