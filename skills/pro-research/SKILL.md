@@ -2,7 +2,7 @@
 name: pro-research
 description: 医学、麻酔、医療機器の調達、技術、科学、製品比較、未知の分野で、複数段階の専門調査や原典の検証、反証を含む比較を求められたときに使います。単一の事実の確認、提供資料の翻訳や校正だけの依頼は対象外です。
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # 専門調査の進め方
@@ -15,7 +15,7 @@ metadata:
 
 ## 段階0．問いと対象を決める
 
-Codex、Claude Code、Antigravity、claude.aiで同じ手順を使います。Python 3.10以上を使います。`<skill_dir>`はこのファイルのある場所、`<work_dir>`は本人専用の新規フォルダです。claude.ai（Desktopのチャットを含む）の実行環境では、マウント先の例が`/mnt/skills/user/pro-research`、作業先の例が`/tmp/research-<slug>-<YYYYMMDD>`です。
+Codex、Claude Code、Antigravity、claude.aiで同じ手順を使います。Python 3.10以上を使います。`<skill_dir>`はこのファイルのある場所、`<work_dir>`は本人専用の新規フォルダです。claude.aiでの配置例は`/mnt/skills/user/pro-research`、作業先は`/tmp/research-<slug>-<YYYYMMDD>`です。
 
 依頼の原文と訂正を保存し、`intake.yaml`に次の項目を書きます。判断が変わる不明点だけ確かめます。
 
@@ -62,7 +62,7 @@ python3 -I -B "<skill_dir>/scripts/routing_plan.py" quota-gate
 
 問い・期間・探索先で3〜5本に分け、`routing-plan.json`の`dispatch_guide`に従います。`tiered`では中位モデルが検索、原文保存、`ledger.py add-fact`で行番号つき逐語登録まで行い、結論は要約しません。非劣性区間、早期中止、登録番号不一致などの原表監査は上位モデルに任せます。Antigravityの`invoke_subagent`は組込の`self`か`research`、Claude Codeの`Agent`は`opus`か`sonnet`、Codexの`spawn_agent`は`fork_turns`に`none`を指定します。並列実行できなければ反証も含め順に調べます。各担当の上限は開始前に8〜12回で固定し、検索・取得・失敗・再試行を各1回と数えます。上限か本人の期限で止めます。
 
-1. 論文を探します。PubMedのほか、OpenAlex、Crossref、Semantic Scholar、arXiv、J-STAGEを論点に応じて使います。総説から引用先へ、さらに主要試験や原データへと2段階たどります。原典に着いたら付録、訂正、撤回を確かめます。被引用文献と著者からも抜けを探します。
+1. 論文を探します。PubMedのほか、OpenAlex、Crossref、Semantic Scholar、arXiv、J-STAGE、利用可能な学術・規制DB連携を論点に応じて使います。総説から引用先へ、さらに主要試験や原データへと2段階たどります。長いPDFや表計算は該当頁やシート・セル範囲だけを指定して読み、付録、訂正、撤回、被引用文献と著者からも抜けを確かめます。
 2. 国内の公的資料を確認します。医薬品医療機器総合機構の電子添文、インタビューフォーム、審査報告書、厚生労働省の通知、償還条件、学会指針、価格資料を取得します。複数の価格は合計前に内訳・期間・通貨・税込条件をそろえて検算します。
 3. 必ず反証と害を探します。差が出なかった試験、逆の結果、系統的レビューや統合解析、早期中止、試験登録との不一致、国内の適応外使用を確認します。日米仏加のPMDA、FDA、ANSM、Health Canadaなどで回収と安全性通知を引きます。該当しない論点には理由を書きます。現場の声が要る場合だけ[投稿の7つの調べ方](references/profile-exploratory.md)を使い、査読論文や公的資料と分けます。
 
@@ -126,4 +126,4 @@ python3 -I -B "<skill_dir>/scripts/render_report.py" "<work_dir>" --format html 
 
 GoogleドキュメントはGoogle Docs/Drive CLI認証済みのAntigravityで直接作成します。未認証時やClaudeでは取込用の`report.gdoc.md`と`report.html`を保存します。既存・保留時は照合だけ行います。
 
-claude.aiで`/mnt/user-data/outputs/`があれば、今回の`--json`の`outputs`にある`path`（例：`report-2.html`）からそこへ希望形式の標準名（`report.html`、`report.pdf`、`report.md`）でコピーして渡します。`gdoc`未作成時は`report.gdoc.md`、`report.html`と原稿`report.md`を渡します。HTMLはArtifactでも表示できます。
+claude.aiで`/mnt/user-data/outputs/`があれば、`--json`の`outputs`にある`path`を標準名（`report.html`、`report.pdf`、`report.md`）でそこへ写して渡します。`gdoc`未作成時は`report.gdoc.md`、`report.html`、`report.md`を渡し、HTMLはArtifact表示も使えます。

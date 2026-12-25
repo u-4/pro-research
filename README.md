@@ -55,7 +55,7 @@ MacとWindowsではログイン時と毎日、更新を試みます。通信で�
 
 ### Claudeのチャット
 
-1. [Releases](https://github.com/u-4/pro-research/releases)から`pro-research-skill-2.1.0.zip`をダウンロードします。
+1. [Releases](https://github.com/u-4/pro-research/releases)から`pro-research-skill-2.2.0.zip`をダウンロードします。
 2. 「設定 → 機能」で「コード実行とファイル作成」をオンにします。
 3. 「カスタマイズ → スキル」でZIPを展開せずにアップロードし、有効にします。
 

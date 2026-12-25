@@ -24,7 +24,7 @@
 - [MaryCache/imozuruの`e9088064ea1ad4bd714d65791c9619a1a856e14b`](https://github.com/MaryCache/imozuru/commit/e9088064ea1ad4bd714d65791c9619a1a856e14b)
 - [MaryCache/imozuru-xの`47c964dcad4cc9fd972c9a8a4d2d0f7f50c81751`](https://github.com/MaryCache/imozuru-x/commit/47c964dcad4cc9fd972c9a8a4d2d0f7f50c81751)
 - [Weizhena/Deep-Research-skillsの`6ce38f60e3f8b22502c29873f96503a4e0c5addb`](https://github.com/Weizhena/Deep-Research-skills/commit/6ce38f60e3f8b22502c29873f96503a4e0c5addb)
-- [google-gemini/demolabの`482f4ef68d6faf4daca4443aca7a63d073f8f21d`](https://github.com/google-gemini/demolab/commit/482f4ef68d6faf4daca4443aca7a63d073f8f21d)
+- [google-gemini/demolabの`19edd061dae1c4d792928177b7b8a16f0de8e7b6`](https://github.com/google-gemini/demolab/commit/19edd061dae1c4d792928177b7b8a16f0de8e7b6)
 - `medical-procurement-skills`の`4822bc020d7aeb69f2335cfdf3073473678d96a8`（u-4の非公開前身スキル、MIT全文は下掲）
 
 ## MaryCache/imozuru v3.1
