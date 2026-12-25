@@ -9,7 +9,6 @@
 URL の状態は candidate → opened_unverified → fetch_attempted → saved_verified の順に進む。
 後ろ2つは Core だけが決める。fetch_attempted は fetch-log.jsonl に記録がある URL、
 saved_verified は記録が OK で、しかも sources/ に実ファイル（symlink でない通常ファイル）がある URL。
-ワーカーの返答（jobs/）がこの2つを名乗っていても採らず、opened_unverified に落とす。
 
 二次資料が「一次出典はこの URL」と指していて、その一次の URL が直接は保存されていない原文は、
 provenance_tier を unverified_secondary（未裏取り系統）にして、保存済みの一次資料と分けて数える。
@@ -17,7 +16,7 @@ provenance_tier を unverified_secondary（未裏取り系統）にして、保�
 使い方:
     corpus.py rebuild <topic> [--json]
     corpus.py states  <topic> [--json]
-標準ライブラリと、同じフォルダの _core.py・jobs.py だけを使う。
+標準ライブラリと、同じフォルダの _core.py だけを使う。
 """
 
 from __future__ import annotations
@@ -33,12 +32,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _core  # noqa: E402
-import jobs  # noqa: E402
 
 SCHEMA_VERSION = 1
 FETCH_LOG_FILE = "fetch-log.jsonl"
 CORPUS_FILE = "corpus.jsonl"
-QUERIES_FILE = "queries.jsonl"
 SOURCES_DIR = "sources"
 MAX_LOG_BYTES = 64 * 1024 * 1024
 # ハッシュを取る原文 1 本の上限。これを超える原文は保存済みと認めない
@@ -59,7 +56,7 @@ def _read_topic_file(topic: Path, filename: str) -> bytes | None:
     path = topic / filename
     if not path.exists() and not path.is_symlink():
         return None
-    if path.is_symlink() and not jobs.path_confined(path, topic):
+    if path.is_symlink() and not _core.path_confined(path, topic):
         raise ValueError(f"{filename} が topic の外を指す symlink")
     if not path.is_file():
         raise ValueError(f"{filename} が通常ファイルではない")
@@ -111,7 +108,7 @@ def load_fetch_log(topic: Path) -> tuple[list[dict], list[dict]]:
 def _sources_root(topic: Path) -> Path | None:
     """sources/ の実体。無い・symlink・topic の外を指すときは None（何も保存済みと認めない）。"""
     root = topic / SOURCES_DIR
-    if root.is_symlink() or not root.is_dir() or not jobs.path_confined(root, topic):
+    if root.is_symlink() or not root.is_dir() or not _core.path_confined(root, topic):
         return None
     return Path(os.path.realpath(root))
 
@@ -374,8 +371,7 @@ def rebuild_corpus(topic: Path) -> dict:
 # ---------------------------------------------------------------------------
 
 def _raise_state(states: dict[str, dict], url: object, state: str, evidence: str, *,
-                 forged: bool = False, name: str | None = None) -> None:
-    """URL の状態を、より進んだ状態にだけ更新する（後戻りしない）。根拠と偽装の申告は積み上げる。"""
+                 name: str | None = None) -> None:
     if not isinstance(url, str):
         return
     key = _core.normalize_url_key(url, strict=False)
@@ -388,12 +384,11 @@ def _raise_state(states: dict[str, dict], url: object, state: str, evidence: str
         node["evidence"].append(evidence)
     if name is not None and name not in node["names"]:
         node["names"].append(name)
-    node["forged_claim_rejected"] = node["forged_claim_rejected"] or forged
 
 
 def _apply_queries(topic: Path, states: dict[str, dict]) -> int:
     """検索の記録（queries.jsonl）の hits[].url と also[] を candidate にする。"""
-    records, malformed = _read_jsonl(topic, QUERIES_FILE)
+    records, malformed = _read_jsonl(topic, _core.QUERIES_FILE)
     for record in records:
         for hit in record.get("hits") if isinstance(record.get("hits"), list) else []:
             if not isinstance(hit, dict):
@@ -402,42 +397,6 @@ def _apply_queries(topic: Path, states: dict[str, dict]) -> int:
             for alt in hit.get("also") if isinstance(hit.get("also"), list) else []:
                 _raise_state(states, alt, "candidate", "queries")
     return len(malformed)
-
-
-def _worker_state(node: dict) -> tuple[str, bool]:
-    """ワーカーの1要素が申告した状態を、(Core が認める状態, 偽装の申告があったか) にする。
-
-    認めるのは candidate と opened_unverified だけ。Core 専用の状態（書き方を変えたものも含む）や、
-    知らない値は採らない。偽装の申告は、Core 専用の状態を名乗ったとき、または commit 時に印が付いたとき。
-    """
-    claimed = [str(node.get(k)).strip().casefold() for k in ("url_state", "state") if isinstance(node.get(k), str)]
-    forged = node.get("forged_state_rejected") is True or any(c in _core.CORE_ONLY_URL_STATES for c in claimed)
-    if forged or "opened_unverified" in claimed:
-        return "opened_unverified", forged
-    return "candidate", False
-
-
-def _worker_nodes(record: dict) -> list[dict]:
-    """返答 1 件の中の、URL を持つ要素（返答の直下と hits[]）。"""
-    nodes = [record]
-    if isinstance(record.get("hits"), list):
-        nodes += [h for h in record["hits"] if isinstance(h, dict)]
-    return nodes
-
-
-def _apply_jobs(topic: Path, states: dict[str, dict]) -> int:
-    """確定したジョブの返答を candidate・opened_unverified にする。偽装の申告の数を返す。"""
-    forged_total = 0
-    for attempt in jobs.list_committed_attempts(topic):
-        evidence = f"jobs/{attempt['meta']['job_id']}/{attempt['meta']['attempt_id']}"
-        for record in attempt["records"]:
-            for node in _worker_nodes(record):
-                state, forged = _worker_state(node)
-                forged_total += int(forged)
-                _raise_state(states, node.get("url"), state, evidence, forged=forged)
-                for alt in node.get("also") if isinstance(node.get("also"), list) else []:
-                    _raise_state(states, alt, "candidate", evidence)  # 代替リンクは、開いた証拠にならない
-    return forged_total
 
 
 def _apply_fetch_log(topic: Path, states: dict[str, dict]) -> int:
@@ -453,14 +412,12 @@ def _apply_fetch_log(topic: Path, states: dict[str, dict]) -> int:
 
 
 def resolve_url_states(topic: Path) -> dict:
-    """URL ごとの状態を、検索の記録・確定したジョブ・取得の記録から決める。
+    """URL ごとの状態を、検索の記録・取得の記録から決める。
 
     状態は saved_verified > fetch_attempted > opened_unverified > candidate の順に強いほうを残す。
-    ワーカーの返答は candidate・opened_unverified までしか上げられない。
     """
     states: dict[str, dict] = {}
     broken = _apply_queries(topic, states)
-    forged_total = _apply_jobs(topic, states)
     broken += _apply_fetch_log(topic, states)
     counts = {state: 0 for state in _core.URL_STATES}
     for node in states.values():
@@ -468,7 +425,7 @@ def resolve_url_states(topic: Path) -> dict:
         node["names"].sort()
         counts[node["state"]] += 1
     return {"schema_version": SCHEMA_VERSION, "states": dict(sorted(states.items())),
-            "counts": counts, "forged_claims_count": forged_total, "malformed_log_lines": broken}
+            "counts": counts, "forged_claims_count": 0, "malformed_log_lines": broken}
 
 
 # ---------------------------------------------------------------------------

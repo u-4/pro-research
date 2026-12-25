@@ -2,7 +2,7 @@
 name: pro-research
 description: 医学、麻酔、医療機器の調達、技術、科学、製品比較、未知の分野で、複数段階の専門調査や原典の検証、反証を含む比較を求められたときに使います。単一の事実の確認、提供資料の翻訳や校正だけの依頼は対象外です。
 metadata:
-  version: "2.2.1"
+  version: "2.3.0"
 ---
 
 # 専門調査の進め方
@@ -10,12 +10,12 @@ metadata:
 ## 守ることは3つです
 
 1. 公開検索の前に、答えを確認できる場所を`authority-map.yaml`に書き、利用を許可された資料を調べます。届かなかった原典や契約資料も結果に残します。
-2. 数値、適応、仕様、効果の向きは原文で確かめます。検索結果の抜粋や要約だけで決めず、`sources/`に原文を保存します。引用、計算、表現を順に機械で点検します。
-3. 検証に使う`ledger/`、`claims-table.md`、`prisma-s.md`と、読む人に渡す`report.md`を分けます。冒頭は場面別の判断と例外です。`E01`や`[^F1]`など内部の番号は載せません。
+2. 数値、適応、仕様、効果の向きは原文で確かめ、原文を`sources/`に保存します。
+3. 台帳や検索記録と読者用の`report.md`を分けます。冒頭に判断と例外を置き、内部番号は載せません。
 
 ## 段階0．問いと対象を決める
 
-Python 3.10以上を使います。`<skill_dir>`はこのファイルのある場所、`<work_dir>`は本人専用の新規フォルダです。claude.ai（Desktopのチャットを含む）での例は`/mnt/skills/user/pro-research`と`/tmp/research-<slug>-<YYYYMMDD>`です。
+Python 3.10以上を使います。`<skill_dir>`はこのファイルの場所、`<work_dir>`は本人専用の新規フォルダです。claude.aiでは例として`/mnt/skills/user/pro-research`と`/tmp/research-<slug>-<YYYYMMDD>`を使います。
 
 依頼の原文と訂正を保存し、`intake.yaml`に次を書きます。判断が変わる不明点だけ確かめます。
 
@@ -34,11 +34,11 @@ tools_available: []
 
 形式変更は検証済みの`report.md`から段階3の変換だけを行い、再調査・再登録はしません。
 
-`routing_mode`は共通設定に従う`auto`が既定です。上位モデル統一は`uniform`、収集を中位に任せるなら`tiered`、個別指定は`manual`です。臨床、薬理、麻酔、指針、安全性は[医学](references/profile-medical.md)、機器、回収、国内価格、償還は[調達](references/profile-procurement.md)、未知の技術や科学、多品目は[探索と比較](references/profile-exploratory.md)を読みます。複合案件は該当する手引きを併用します。
+`routing_mode`は共通設定の`auto`、上位統一の`uniform`、中位が収集する`tiered`、個別指定の`manual`から選びます。臨床、薬理、麻酔、安全性は[医学](references/profile-medical.md)、機器、回収、価格、償還は[調達](references/profile-procurement.md)、未知の分野や多品目は[探索と比較](references/profile-exploratory.md)を参照し、必要なら併用します。
 
 ## 段階1．探す場所を決め、手元の資料を調べる
 
-対象と例ごとに`authority-map.yaml`に判断条件、原典と版、探索先、取得状況を書きます。公開論文、国内当局と学会、本人の資料、契約サービスの欄を設け、反対仮説、害や回収も別行にします。契約資料で判断が変わる場合は依頼先、理由、未取得時の疑問も残します。
+`authority-map.yaml`の`tracks`に`- id: trials`などの行を作り、問いごとに条件、原典と版、取得状況を記録します。論文、国内当局・学会、本人資料、契約資料を調べ、反対仮説、害や回収も別行にします。契約先、依頼理由、未取得の影響も残します。
 
 端末（Codex、Claude Code、Antigravity）では次を実行します。
 
@@ -46,7 +46,7 @@ tools_available: []
 python3 -I -B "<skill_dir>/scripts/personal_search.py" "<work_dir>" --query "<正式名>" --query "<別名>" --docs-dir "<資料フォルダ>" --json
 ```
 
-指定されたローカル資料フォルダ（`--docs-dir`は複数指定可）や接続済みのドライブ・ノート連携を先に確認します。フォルダは環境変数`PRO_RESEARCH_DOCS_DIR`でも指定できます。未指定なら端末検索を省きます。`personal-search.json`を読み、未接続、未取得、一致なしを`authority-map.yaml`に分けて記録し、公開一次資料に進みます。
+指定されたローカル資料フォルダ（`--docs-dir`は複数指定可）や接続済みのドライブ・ノート連携を先に確認します。フォルダは環境変数`PRO_RESEARCH_DOCS_DIR`でも指定できます。未指定なら端末検索を省き、`authority-map.yaml`に`--docs-dir 未設定`と記します。`personal-search.json`を読み、未接続、未取得、一致なしを`authority-map.yaml`に分けて記録し、公開一次資料に進みます。
 
 手元の原文は既定で最大10件を作業用に写します。`--max-ingest 0`なら候補だけを示します。患者情報や持ち出せない資料は取り込まず、個人の内容を外部の検索語や依頼文に入れません。`--no-personal`は手元の資料を使わない比較試験に限ります。
 
@@ -59,28 +59,29 @@ python3 -I -B "<skill_dir>/scripts/routing_plan.py" quota-gate
 
 ## 段階2A．分担して検索し、原典までたどる
 
-問い・期間・探索先で3〜5本に分け、`routing-plan.json`の`dispatch_guide`に従います。`tiered`では中位モデルが検索、原文保存、`ledger.py add-fact`で行番号つき逐語登録まで行い、結論は要約しません。非劣性区間、早期中止、登録番号不一致などの原表監査は上位モデルに任せます。`inherit`の担当はモデル指定を省きます。並列実行できなければ反証も含め順に調べます。各担当の上限は開始前に8〜12回で固定し、検索・取得・失敗・再試行を各1回と数え、上限か本人の期限で止めます。
+開始時に一度だけ`ledger.py init "<work_dir>" --question "<問い>"`を実行します。探索先で3〜5本に分け、`routing-plan.json`の`dispatch_guide`に従います。各担当は原文を保存し、行番号つきの引用を`ledger.py add-batch`で一括登録します。1件なら`ledger.py add-fact`も使えます。中位は結論を要約せず、非劣性や早期中止、登録番号の不一致は上位が原表で点検します。`inherit`はモデル指定を省き、並列不可なら順に進めます。各担当の上限を8〜12回で先に固定し、検索・取得・失敗・再試行を各1回と数え、上限か本人の期限で止めます。
 
-1. PubMedのほか、論点に応じてOpenAlex、Crossref、Semantic Scholar、arXiv、J-STAGE、利用可能な学術・規制DB連携で論文を探します。総説から引用先へ、さらに主要試験や原データへと2段階たどります。長いPDFや表計算は該当頁やシート・セル範囲だけを読み、付録、訂正、撤回を確かめます。被引用文献と著者からも抜けを探します。
+1. PubMed、OpenAlex、Crossref、Semantic Scholar、arXiv、J-STAGEや学術・規制DBで調べます。総説から論文、主要試験や原データへ2段階たどり、被引用文献、著者、付録、訂正、撤回も確認します。長い資料は該当頁やセル範囲を読みます。
 2. 国内の公的資料として、PMDAの電子添文、インタビューフォーム、審査報告書、厚生労働省の通知、償還条件、学会指針、価格資料を取得します。複数の価格は合計前に内訳・期間・通貨・税込条件をそろえて検算します。
-3. 必ず反証と害を探します。差が出なかった試験、逆の結果、系統的レビューや統合解析、早期中止、試験登録との不一致、国内の適応外使用を確認します。日米仏加のPMDA、FDA、ANSM、Health Canadaなどで回収と安全性通知を引きます。該当しない論点には理由を書きます。現場の声が要る場合だけ[投稿の7つの調べ方](references/profile-exploratory.md)を使い、査読論文や公的資料と分けます。
+3. 必ず反証と害を探します。差のない試験、逆の結果、統合解析、早期中止、登録との不一致、国内適応外を確認します。日米仏加のPMDA、FDA、ANSM、Health Canadaで回収と安全性通知を調べ、該当しなければ理由を残します。現場の声は[投稿の7つの調べ方](references/profile-exploratory.md)で調べ、公的資料や査読論文と分けます。
 
-claude.aiでPythonの外部通信、CLIの分担や`x_research.py`が使えない場合は、次のコマンドを省き、組込の`web_search`、`web_fetch`と利用可能な学術連携で同じ3軸を調べます。原文をUTF-8で保存し、`ingest.py "<work_dir>/sources" --file "<原文>" --url "<URL>"`で取り込みます。`ledger.py`、`biblio.py`、`report_lint.py`、`render_report.py`はオフラインで使えます。
+claude.aiで外部通信や分担が使えなければ、組込の`web_search`、`web_fetch`や学術連携で同じ3軸を調べます。UTF-8の原文を`ingest.py "<work_dir>/sources" --file "<原文>" --url "<URL>"`で取り込みます。
 
 ```sh
-python3 -I -B "<skill_dir>/scripts/pubmed_search.py" --query "<検索式>" --peek
-python3 -I -B "<skill_dir>/scripts/citation_chain.py" refs <PMID> --max-results 200 --tsv "<work_dir>/refs.tsv"
+python3 -I -B "<skill_dir>/scripts/pubmed_search.py" --query "<検索式>" --peek --log "<work_dir>"
+python3 -I -B "<skill_dir>/scripts/citation_chain.py" refs <PMID> --log "<work_dir>" --round 1
 python3 -I -B "<skill_dir>/scripts/scholar.py" search "<検索式>" --preset all --topic "<work_dir>" --log --round 1
 python3 -I -B "<skill_dir>/scripts/chain.py" cites "<DOI>" --log "<work_dir>" --round 1
 python3 -I -B "<skill_dir>/scripts/fetch.py" "<work_dir>/sources" "<資料名>" "<URL>" --origin "<一次資料のURL>"
+python3 -I -B "<skill_dir>/scripts/ledger.py" add-batch "<work_dir>" --file "<担当分のJSONL>" --json
 python3 -I -B "<skill_dir>/scripts/x_research.py" search --axis seed --query "<公開語>" --ingest-dir "<work_dir>" --json
 ```
 
 X検索は認証済みの`grok`を使える場合に限ります。使えなければ未実施と記録します。
 
-原典自体も別名で保存し、未確認の出所には`--origin 不明`を使います。検索ごとに`queries.jsonl`へ検索式、対象、日付、件数、行き止まりを残します。自動記録のない分は`round`、`by`、`method`、`query`と、候補ごとの`title`と`url`を並べた`hits`を重複なく補います。
+一次資料も保存し、出所不明は`--origin 不明`とします。`--log`で検索を`queries.jsonl`に記録します。`pubmed_search.py --out "<work_dir>/refs.csv"`は並列でも同じPMIDの採用理由と引用を統合します。
 
-過半が終わり残り1本の応答が止まったら、そこまでの結果を回収して打ち切ります。結論を左右する穴だけ残りの予算で1回追い、取得できなかった項目、試した経路、判断への影響を地図に戻します。
+過半が終わり残り1本が止まったら結果を回収して打ち切ります。判断に必要な穴だけ予算内で1回追い、未取得と影響を地図に戻します。
 
 ## 段階2B．契約資料を依頼し、回答の引用先を確認する
 
@@ -104,23 +105,15 @@ python3 -I -B "<skill_dir>/scripts/research_bridge.py" ingest "<work_dir>" --pas
 
 ## 段階3．引用を照合し、報告をまとめる
 
-`ledger.py init`は初回だけ実行します。`--file`は`sources/`内のファイル名です。事実は`add-fact`、再計算は`add-derived`、仮定は`add-assumption`、対立説明は`add-rival`で記録し、引数は各操作の`--help`で確認します。
+[報告と点検](references/output-and-review.md)に沿って`claims-table.md`に主張と台帳番号を対応付け、`report.md`を6節で書きます。医学は「要約と推奨」で始め、薬剤は一般名、第5節は段階2Bの質問に絞ります。
 
 ```sh
-python3 -I -B "<skill_dir>/scripts/ledger.py" init "<work_dir>" --question "<問い>"
-python3 -I -B "<skill_dir>/scripts/ledger.py" add-fact "<work_dir>" --file "<資料名>.md" --line 1 --text "<原文と一致する文>" --claim "<支える主張>"
-python3 -I -B "<skill_dir>/scripts/ledger.py" verify "<work_dir>"
-python3 -I -B "<skill_dir>/scripts/pubmed_search.py" --verify-csv "<work_dir>/refs.csv"
-python3 -I -B "<skill_dir>/scripts/biblio.py" prisma "<work_dir>"
-python3 -I -B "<skill_dir>/scripts/biblio.py" queue "<work_dir>"
-python3 -I -B "<skill_dir>/scripts/x_research.py" verify-report "<work_dir>" "<work_dir>/report.md"
-python3 -I -B "<skill_dir>/scripts/report_lint.py" "<work_dir>/report.md"
-python3 -I -B "<skill_dir>/scripts/routing_plan.py" audit-usage "<work_dir>" --runtime <agy|claude|codex> --log "<実行ログ>"
+python3 -I -B "<skill_dir>/scripts/verify_work.py" "<work_dir>" --json
 ```
 
-PubMed利用時は医学の手引きの引用CSVを全件照合し、失敗や省略警告を原文で点検します。通信できない検査は未実施と記します。`claims-table.md`に条件、該当行、反証、未達を記し、[報告と点検](references/output-and-review.md)に従い`report.md`を6節で書きます。医学は「要約と推奨」で始め、第5節の質問は段階2Bで仕分けた論点に絞ります。薬剤は一般名を使います。文面検査は終了コード0まで直し、ログがあれば`audit-usage`で稼働モデルと使用量を確認します。
+原文で誤りと省略警告を確かめます。通信不可なら`--offline`を付け、PubMed再照合は未実施と記します。実行ログがあれば`routing_plan.py audit-usage`でモデルと使用量を確認できます。
 
-独立した担当（`routing-plan.json`の`reviewer`、既定は上位モデル）に重大な誤りの点検を1回依頼します。渡すのは依頼原文、`claims-table.md`、`ledger/`、`report.md`だけです。指摘を原文で確かめて直し、台帳と文面を再点検します。実施できない点と確認範囲を明記します。
+独立した担当（`reviewer`）に依頼原文、主張表、台帳、原稿だけを渡し、重大な誤りを1回点検します。指摘は原典で判断し、修正後に再検証します。未実施の範囲を明記します。
 
 検証後、`--format`で`html`（既定）、`pdf`、`md`、`gdoc`から選びます。
 

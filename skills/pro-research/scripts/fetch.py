@@ -2947,8 +2947,6 @@ def main() -> int:
     sources.mkdir(parents=True, exist_ok=True)
     # 変換や FAIL の後始末は一時置き場だけで行う。同名の原文を検査前に上書きしない。
     # 保存先の中に作るので、成功時の replace はファイルシステムをまたがない。
-    # 結果の行は画面に出すのと同じものを取得の記録にも残す。詳細レポート（digest.py）が
-    # 検索で挙がった URL と突き合わせて〔保存〕〔取得失敗〕を付ける。URL は OK の行に出ないため、ここで記録する
     buf = io.StringIO()
     meta: dict = {}
     try:

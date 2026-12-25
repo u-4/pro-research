@@ -300,12 +300,10 @@ def work_hit(w: dict) -> dict | None:
 
 def log(topic: str, round_: int, cmd: str, key: str, works: list[dict]) -> None:
     """出した一覧を queries.jsonl に足す。URL は DOI を先に、無ければ OpenAlex の頁。無料 PDF も照合に使う。"""
-    import digest  # 同じフォルダ。--log を使うときだけ読む
-
     hits = [hit for hit in map(work_hit, works) if hit is not None]
-    record = digest.normalize_record({
-        "round": round_, "by": "chain.py", "method": cmd, "query": key, "hits": hits}, None, None)
-    digest.append_records(Path(topic).expanduser(), [record])
+    record = _core.normalize_query_record({
+        "round": round_, "by": "chain.py", "method": cmd, "query": key, "hits": hits})
+    _core.append_query_records(Path(topic).expanduser(), [record])
 
 
 if __name__ == "__main__":

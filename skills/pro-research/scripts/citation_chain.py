@@ -348,6 +348,7 @@ def report(seed_desc, found, args, unresolved=(), total=None, seed=None):
                      "first": (rec.get("Author", "").split(";")[0] or "—").strip(),
                      "title": rec.get("Title", "")})
     rows.sort(key=lambda r: (r["status"] != "新規", -int(r["cited"]) if r["cited"] != "—" else 1))
+    ps.log_search(args, "citation_chain.py", args.cmd, args.target, ((r["pmid"], r["title"]) for r in rows))
     capped = f"{total} 件中 {len(found)} 件だけ取得" if total and total > len(found) else f"{len(found)} 件"
     print(f"\n=== {seed_desc}: 関連 {capped} → 条件後 {len(rows)} 件（新規を先、被引用の多い順）===")
     print("  PMID      | 年   | 種別   | 被引用 | 出どころ | 状態 | 筆頭 | 題名")
@@ -442,6 +443,8 @@ def main():
     ap.add_argument("--top", type=int, default=40)
     ap.add_argument("--max-results", type=int, default=200)
     ap.add_argument("--tsv")
+    ap.add_argument("--log", type=Path, help="検索記録を追記する作業フォルダ")
+    ap.add_argument("--round", type=int, default=1)
     args = ap.parse_args()
     if args.max_results < 1:
         ap.error("--max-results は1以上")
@@ -487,6 +490,8 @@ def main():
                 if not url:
                     print("[fulltext] 無料で読める本文が見つからない（有料の可能性）。"
                           "必要ならユーザーにブラウザで PDF を取ってもらう。")
+                    ps.log_search(args, "citation_chain.py", args.cmd, args.target, [],
+                                  deadends=[{"where": "pmc/openalex", "query": args.target, "note": "no_open_fulltext"}])
                     sys.exit(3)
                 try:
                     res, how = fulltext_pdf(url, args.dir, args.target), f"OA PDF {url}"
@@ -494,6 +499,8 @@ def main():
                     if isinstance(e, urllib.error.HTTPError):
                         e.close()
                     print(f"[fulltext] PDF 取得失敗: {e}\n  URL: {url}\n  → ユーザーにブラウザで開いてもらう")
+                    ps.log_search(args, "citation_chain.py", args.cmd, args.target, [],
+                                  deadends=[{"where": "oa_pdf", "query": args.target, "note": str(e)[:120]}])
                     sys.exit(3)
             path, pmids, dois, unresolved = res
             more, missing = dois_to_pmids(dois) if dois else ([], [])

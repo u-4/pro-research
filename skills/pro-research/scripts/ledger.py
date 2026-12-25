@@ -2,7 +2,7 @@
 """構造台帳 ledger/ を作り、事実・派生式・予測・前提・対立説明を不変の ID で持つ（v4 の層2）。
 
 単一の synthesis.json に17のキーを押し込む代わりに、台帳を種類ごとの JSONL に分ける。
-本文（article.md）は標準の Markdown で別に書き、台帳の ID（[^F12] など）で引く（article.py が検査する）。
+主張と台帳の ID は claims-table.md に対応付け、verify_work.py で照合する。
 
     <topic>/ledger/meta.json         … 問い・ギア・許可語・ID の高水位・墓標の一覧
     <topic>/ledger/facts.jsonl       … 事実 F<n>。原文の行から抜き書きを Core が照合し、出典は fetch-log から機械継承
@@ -16,11 +16,12 @@ meta.json の高水位が下がることも、墓標が活きた記録へ戻る�
 
 使い方（標準ライブラリと、同じフォルダの _core.py・corpus.py だけを使う）:
     ledger.py init <topic> --question 問い [--gear 1|2|3] [--allowed-term 語 ...]
+    ledger.py add-batch <topic> [--file ファイル名|-] [--json]
     ledger.py add-fact <topic> --file 原文 --line N [--end N] --text 抜き書き [--claim 主張] [--origin URL]
     ledger.py tombstone-fact <topic> --id F1 --reason 理由   （派生式は tombstone-derived --id D1）
     ledger.py add-derived <topic> --expr 式 --inputs J [--unit 単位] [--round-digits N] [--expected 値]
     ledger.py add-prediction <topic> --claim 主張 [--resolved-fid F1 ...] [--post-hoc]
-    ledger.py resolve-prediction <topic> <予測ID> --resolved-fid F1|X1 ...   （封印後に裏づけを紐付ける。post_hoc は変えない）
+    ledger.py resolve-prediction <topic> <予測ID> --resolved-fid F1 ...   （封印後に裏づけを紐付ける。post_hoc は変えない）
     ledger.py add-assumption <topic> --statement 前提 [--dependent-claim 主張 ...]
     ledger.py add-rival <topic> --title 題 --target-claim 主張 --opposing-fid F1 ...
     ledger.py verify <topic>
@@ -59,17 +60,12 @@ DERIVED_FILE = "derived.jsonl"
 PREDICTIONS_FILE = "predictions.jsonl"
 ASSUMPTIONS_FILE = "assumptions.jsonl"
 RIVALS_FILE = "rivals.jsonl"
-# 実験の記録（experiment.py が書く）。台帳の束（ledger_hashes）に含め、監査の後の改竄を束のずれで見つけるために名前だけここで持つ
-EXPERIMENTS_FILE = "experiments.jsonl"
-EXPERIMENTS_META_FILE = "experiments-meta.json"
 # 台帳の読み書きの排他に使うロックファイル。内容は無く、記録とは別のファイルに掛ける（置き換えで inode が変わるため）
 LOCK_FILE = ".ledger.lock"
 
 # ID の頭文字と、それを持つファイル。F=事実・D=派生式・P=予測・A=前提・R=対立説明
 KIND_FILES = {"F": FACTS_FILE, "D": DERIVED_FILE, "P": PREDICTIONS_FILE, "A": ASSUMPTIONS_FILE, "R": RIVALS_FILE}
 LEDGER_FILES = (META_FILE, *KIND_FILES.values())
-# 監査の束に含めるファイル。LEDGER_FILES に実験の記録を追加したもの
-BUNDLED_FILES = (*LEDGER_FILES, EXPERIMENTS_FILE, EXPERIMENTS_META_FILE)
 # 台帳 1 ファイルの読む上限。これを超える台帳は人が読める量ではなく、壊れているか悪意がある
 MAX_LEDGER_BYTES = 32 * 1024 * 1024
 STATUS_ACTIVE = "active"
@@ -313,11 +309,12 @@ def _clean_terms(terms: list[str]) -> list[str]:
 # 3. 事実 F<n>（出典の機械継承・抜き書きの照合・墓標）
 # ---------------------------------------------------------------------------
 
-def _saved_row(topic: Path, file: str) -> dict:
+def _saved_row(topic: Path, file: str, rows: dict | None = None) -> dict:
     """file を saved_verified で持つ corpus の行。無ければ断る（保存の記録と実ファイルの両方で確認済みのものだけ）。"""
     if not isinstance(file, str) or not file:
         raise ValueError("file は原文のファイル名")
-    rows = saved_rows_by_file(topic)
+    if rows is None:
+        rows = saved_rows_by_file(topic)
     # 同じ名前でも、濁点を分けた形（NFD）で保存した名前と、渡された名前の符号化が違うことがある
     row = rows.get(file) or next((r for name, r in rows.items() if unicodedata.normalize("NFC", name)
                                   == unicodedata.normalize("NFC", file)), None)
@@ -364,27 +361,24 @@ def _quote_of(fact: dict) -> dict:
 @_locked
 def add_fact(topic: Path, *, file: str, line: int, end: int | None = None, text: str, claim: str = "",
              fact_id: str | None = None, origin: str | None = None, now: datetime | str | None = None) -> dict:
-    """事実を台帳へ追加する。出典は corpus.py から機械継承し、抜き書きは原文と厳密に突き合わせる。
+    fields = _fact_fields(topic, file, line, text, end, claim, origin)
+    return _add_one(topic, "F", fields, fact_id, now)
 
-    origin は、書き手の自己申告と正本の食い違いを検出するためだけに受け取る（値は正本のものを使う）。
-    strict_omission で「…」の範囲・断片の長さ・行の範囲を縛り、省略部の否定語は警告として残す。
-    """
-    if not isinstance(claim, str) or not isinstance(text, str):
-        raise ValueError("claim と text は文字列")
-    meta = load_meta(topic)
-    row = _saved_row(topic, file)
+
+def _fact_fields(topic, file, line, text, end=None, claim="", origin=None, section="", *, rows=None):
+    if not all(isinstance(v, str) for v in (claim, text, section)):
+        raise ValueError("claim, text, section は文字列")
+    if type(line) is not int or (end is not None and type(end) is not int):
+        raise ValueError("line, end は整数")
+    row = _saved_row(topic, file, rows)
     _check_origin_claim(row, origin)
     quote = {"file": row["file"], "line": line, "end": end, "text": text}
     check = _core.verify_quote_file(Path(os.path.realpath(topic)) / corpus.SOURCES_DIR, quote, strict_omission=True)
     if not check.ok:
         hint = "" if end else "。--lineの2行先より後ろまで続く文は、終わりの行を--endで指定する"
         raise ValueError(f"抜き書きを原文と照合できない: {check.reason}{hint}")
-    records = read_records(topic, "F")
-    record = {"schema_version": SCHEMA_VERSION, "id": _allocate_id(meta, records, "F", fact_id),
-              "status": STATUS_ACTIVE, "created_at": now_text(now), **quote, "claim": claim,
-              **{key: row[key] for key in PROVENANCE_FIELDS}, "omission_warnings": list(check.warnings)}
-    _commit_new(topic, meta, "F", records, record, now)
-    return record
+    return {**quote, "claim": claim.strip(), **({"section": section.strip()} if section.strip() else {}),
+            **{key: row[key] for key in PROVENANCE_FIELDS}, "omission_warnings": list(check.warnings)}
 
 
 @_locked
@@ -425,13 +419,10 @@ def _references_of(record: dict) -> set[str]:
     for item in (record.get("inputs") or {}).values():
         if isinstance(item, dict):
             refs.add(str(item.get("fid")))
-    for key in ("evidence_fids", "refuting_fids", "opposing_fids", "resolved_fids"):
+    for key in ("evidence_fids", "refuting_fids", "opposing_fids", "resolved_fids", "resolved_by"):
         value = record.get(key)
         if isinstance(value, list):
             refs.update(str(v) for v in value)
-    by = record.get("resolved_by")  # 実験 X<n> は事実の台帳の外にあるため、事実 ID だけを依存として数える
-    if isinstance(by, list):
-        refs.update(v for v in by if isinstance(v, str) and v.startswith("F"))
     return refs
 
 
@@ -768,15 +759,22 @@ def check_unit_hygiene(names: set[str], units: dict[str, str]) -> list[str]:
             for name, unit in sorted(units.items()) if unit in UNIT_CONSTANT and UNIT_CONSTANT[unit] not in names]
 
 
-def _check_expected(expected: str | None, exact: Fraction, round_digits: int | None) -> list[str]:
-    """expected が再計算値と合うか。丸めがあれば「その桁に丸めて一致する」まで、無ければ厳密に一致。"""
+def _check_expected(expected: str | None, exact: Fraction, round_digits: int | None, tolerance=None) -> list[str]:
     if expected is None:
         return []
     try:
         claimed = parse_number_literal(expected)
     except ValueError:
         return [f"expected を数として読めない: {expected}"]
-    tolerance = Fraction(0) if round_digits is None else Fraction(1, 2) / Fraction(10) ** round_digits
+    if tolerance is None:
+        tolerance = Fraction(0) if round_digits is None else Fraction(1, 2) / Fraction(10) ** round_digits
+    else:
+        try:
+            tolerance = parse_number_literal(tolerance)
+        except ValueError as exc:
+            return [f"tolerance: {exc}"]
+        if tolerance < 0:
+            return ["tolerance は 0 以上"]
     if abs(claimed - exact) > tolerance:
         return [f"expected={expected} が再計算値と合わない（再計算値は {decimal_text(fraction_to_decimal(exact, round_digits))}）"]
     return []
@@ -811,7 +809,7 @@ def evaluate_spec(spec: dict, facts: dict[str, dict]) -> tuple[str | None, str |
     except ValueError as exc:
         return None, None, [str(exc)]
     return (decimal_text(fraction_to_decimal(exact, round_digits)), decimal_text(fraction_to_decimal(exact)),
-            _check_expected(spec.get("expected"), exact, round_digits))
+            _check_expected(spec.get("expected"), exact, round_digits, spec.get("tolerance")))
 
 
 def derived_values(record: dict, facts: dict[str, dict]) -> set[Decimal]:
@@ -820,7 +818,7 @@ def derived_values(record: dict, facts: dict[str, dict]) -> set[Decimal]:
     記録に保存した computed・exact は読まず、式と入力から評価し直した値だけを返す（手で書き換えた値を根拠にしない）。
     評価に失敗する記録は空の集合を返す。
     """
-    spec = {k: record.get(k) for k in ("expr", "inputs", "round_digits", "expected")}
+    spec = {k: record.get(k) for k in ("expr", "inputs", "round_digits", "expected", "tolerance")}
     computed, exact, problems = evaluate_spec(spec, facts)
     if problems or computed is None or exact is None:
         return set()
@@ -834,30 +832,32 @@ def derived_values(record: dict, facts: dict[str, dict]) -> set[Decimal]:
 def add_derived(topic: Path, *, expr: str, inputs: dict, unit: str = "", round_digits: int | None = None,
                 expected: object = None, label: str = "", derived_id: str | None = None,
                 now: datetime | str | None = None) -> dict:
-    """派生式を台帳へ追加する。入力はすべて活きた事実の抜き書きにある数で、式は数の直書きを持たない。"""
+    fields = _derived_fields(active_facts(topic), expr, inputs, unit, round_digits, expected, label)
+    return _add_one(topic, "D", fields, derived_id, now)
+
+
+def _derived_fields(facts, expr, inputs, unit="", round_digits=None, expected=None, label="", tolerance=None):
     if not isinstance(unit, str) or not isinstance(label, str):
         raise ValueError("unit と label は文字列")
-    meta = load_meta(topic)
     spec = {"expr": expr.strip() if isinstance(expr, str) else expr, "inputs": inputs,
             "round_digits": round_digits, "expected": _expected_text(expected)}
-    computed, exact, problems = evaluate_spec(spec, active_facts(topic))
+    if tolerance is not None:
+        if expected is None:
+            raise ValueError("tolerance には value が必要")
+        spec["tolerance"] = _expected_text(tolerance)
+    computed, exact, problems = evaluate_spec(spec, facts)
     if problems or computed is None:
         raise ValueError("; ".join(problems))
-    records = read_records(topic, "D")
-    record = {"schema_version": SCHEMA_VERSION, "id": _allocate_id(meta, records, "D", derived_id),
-              "status": STATUS_ACTIVE, "created_at": now_text(now), **spec,
-              "inputs": {k: {"fid": v["fid"], "number": v["number"], "unit": v.get("unit", "")}
-                         for k, v in sorted(inputs.items())},
-              "unit": unit, "label": label, "computed": computed, "exact": exact}
-    _commit_new(topic, meta, "D", records, record, now)
-    return record
+    return {**spec, "inputs": {k: {"fid": v["fid"], "number": v["number"], "unit": v.get("unit", "")}
+                               for k, v in sorted(inputs.items())},
+            "unit": unit.strip(), "label": label.strip(), "computed": computed, "exact": exact}
 
 
 # ---------------------------------------------------------------------------
 # 6. 予測 P・前提 A・対立説明 R
 # ---------------------------------------------------------------------------
 
-def _require_active_facts(topic: Path, fids: object, label: str, *, non_empty: bool = False) -> list[str]:
+def _require_active_facts(facts: dict, fids: object, label: str, *, non_empty: bool = False) -> list[str]:
     """fids が、活きた事実の ID の一覧か。そうでなければ ValueError。"""
     if fids is None:
         fids = []
@@ -865,7 +865,6 @@ def _require_active_facts(topic: Path, fids: object, label: str, *, non_empty: b
         raise ValueError(f"{label} は事実 ID の一覧")
     if non_empty and not fids:
         raise ValueError(f"{label} が空（同じ出典の言い換えで済ませず、反対の事実を 1 件以上持つ）")
-    facts = active_facts(topic)
     missing = [f for f in fids if f not in facts]
     if missing:
         raise ValueError(f"{label} に活きた事実でない ID: {', '.join(missing)}")
@@ -888,7 +887,7 @@ def add_prediction(topic: Path, *, claim: str, prediction_id: str | None = None,
     原文が 0 本の事前の封印だけが post_hoc を偽にでき、封印後に見つけた裏づけは resolve_prediction で紐付ける。
     """
     meta = load_meta(topic)
-    fids = _require_active_facts(topic, resolved_fids, "resolved_fids")
+    fids = _require_active_facts(active_facts(topic), resolved_fids, "resolved_fids")
     sources = Path(os.path.realpath(topic)) / corpus.SOURCES_DIR
     records = read_records(topic, "P")
     count = _core.count_sources(sources)
@@ -907,22 +906,17 @@ def saved_url_keys(topic: Path) -> set[str]:
             if row.get("url_state") == "saved_verified" and isinstance(row.get("url_key"), str)}
 
 
-_RESOLVE_REF = re.compile(r"[FX][1-9][0-9]*")
-
-
 @_locked
 def resolve_prediction(topic: Path, prediction_id: str, *, resolved_fids: list[str],
                        now: datetime | str | None = None) -> dict:
-    """封印した予測へ、あとから裏づけの事実 ID（F<n>）か検証済みの実験 ID（X<n>）を紐付ける。
+    """封印した予測へ、あとから裏づけの事実 ID（F<n>）を紐付ける。
 
     封印時の post_hoc・resolved_fids・sealed_url_keys は書き換えない。紐付けは resolved_by（追記だけ・重複なし）と
     resolved_at に残るため、事前の封印だった予測が、その後に見つけた事実で「当たった」と数えられるかを後から判別できる。
     """
     if not _is_id(prediction_id, "P"):
         raise ValueError(f"P の ID として読めない: {prediction_id}")
-    if not isinstance(resolved_fids, list) or not resolved_fids or not all(
-            isinstance(r, str) and _RESOLVE_REF.fullmatch(r) for r in resolved_fids):
-        raise ValueError("resolved_fids は F<n> か X<n> の空でない一覧")
+    _require_active_facts(active_facts(topic), resolved_fids, "resolved_fids", non_empty=True)
     meta = load_meta(topic)
     records = read_records(topic, "P")
     target = next((r for r in records if r.get("id") == prediction_id), None)
@@ -930,7 +924,6 @@ def resolve_prediction(topic: Path, prediction_id: str, *, resolved_fids: list[s
         raise ValueError(f"{prediction_id} は台帳に無い")
     if target.get("status") != STATUS_ACTIVE:
         raise ValueError(f"{prediction_id} は活きた予測でない（墓標）")
-    _require_resolution_refs(topic, resolved_fids)
     already = target.get("resolved_by") if isinstance(target.get("resolved_by"), list) else []
     target["resolved_by"] = list(dict.fromkeys([*already, *resolved_fids]))
     target["resolved_at"] = now_text(now)
@@ -939,58 +932,128 @@ def resolve_prediction(topic: Path, prediction_id: str, *, resolved_fids: list[s
     return target
 
 
-def _require_resolution_refs(topic: Path, refs: list[str]) -> None:
-    """F<n> は活きた事実、X<n> は検査を通る実験でなければ断る。"""
-    facts = active_facts(topic)
-    experiments: set[str] | None = None
-    for ref in refs:
-        if ref.startswith("F"):
-            if ref not in facts:
-                raise ValueError(f"{ref} は活きた事実でない")
-            continue
-        if experiments is None:
-            import experiment  # noqa: PLC0415 - experiment.py が ledger を import するため、循環を避けて使う時に読む
-            experiments = experiment.verified_experiment_ids(topic)
-        if ref not in experiments:
-            raise ValueError(f"{ref} は検査を通る実験でない")
-
-
 @_locked
 def add_assumption(topic: Path, *, statement: str, dependent_claims: list[str] | None = None,
                    status: str = STATUS_ACTIVE, evidence_fids: list[str] | None = None,
                    refuting_fids: list[str] | None = None, assumption_id: str | None = None,
                    now: datetime | str | None = None) -> dict:
-    """前提を追加する。依存する主張の一覧と、支える・反する事実を持つ。"""
+    fields = _assumption_fields(active_facts(topic), statement, dependent_claims, status, evidence_fids, refuting_fids)
+    return _add_one(topic, "A", fields, assumption_id, now)
+
+
+def _assumption_fields(facts, statement, dependent_claims=None, status=STATUS_ACTIVE, evidence_fids=None,
+                       refuting_fids=None, reason="", impact=""):
+    if not isinstance(reason, str) or not isinstance(impact, str):
+        raise ValueError("reason, impact は文字列")
     if status not in ASSUMPTION_STATUSES[:-1]:
         raise ValueError(f"status は {', '.join(ASSUMPTION_STATUSES[:-1])} のどれか")
     claims = dependent_claims or []
     if not isinstance(claims, list) or not all(isinstance(c, str) and c.strip() for c in claims):
         raise ValueError("dependent_claims は空でない文字列の一覧")
-    meta = load_meta(topic)
-    records = read_records(topic, "A")
-    record = {"schema_version": SCHEMA_VERSION, "id": _allocate_id(meta, records, "A", assumption_id),
-              "status": status, "created_at": now_text(now), "statement": _non_empty(statement, "statement"),
-              "dependent_claims": claims,
-              "evidence_fids": _require_active_facts(topic, evidence_fids, "evidence_fids"),
-              "refuting_fids": _require_active_facts(topic, refuting_fids, "refuting_fids")}
-    _commit_new(topic, meta, "A", records, record, now)
-    return record
+    return {"status": status, "statement": _non_empty(statement, "statement"), "dependent_claims": claims,
+            "evidence_fids": _require_active_facts(facts, evidence_fids, "evidence_fids"),
+            "refuting_fids": _require_active_facts(facts, refuting_fids, "refuting_fids"),
+            **{k: v.strip() for k, v in (("reason", reason), ("impact", impact)) if v.strip()}}
 
 
 @_locked
 def add_rival(topic: Path, *, title: str, target_claim: str, opposing_fids: list[str],
               status: str = STATUS_ACTIVE, rival_id: str | None = None, now: datetime | str | None = None) -> dict:
-    """対立説明を追加する。反対の事実 ID が 1 件以上要る（同じ出典の言い換えでも免除しない）。"""
+    fields = _rival_fields(active_facts(topic), title, opposing_fids, status, target_claim)
+    return _add_one(topic, "R", fields, rival_id, now)
+
+
+def _rival_fields(facts, title, opposing_fids, status=STATUS_ACTIVE, target_claim=None):
     if status not in RIVAL_STATUSES[:-1]:
         raise ValueError(f"status は {', '.join(RIVAL_STATUSES[:-1])} のどれか")
+    return {"status": status, "title": _non_empty(title, "title"),
+            "target_claim": _non_empty(target_claim, "target_claim") if target_claim is not None else "",
+            "opposing_fids": _require_active_facts(facts, opposing_fids, "opposing_fids", non_empty=True)}
+
+
+def _add_one(topic, kind, fields, explicit, now):
     meta = load_meta(topic)
-    records = read_records(topic, "R")
-    record = {"schema_version": SCHEMA_VERSION, "id": _allocate_id(meta, records, "R", rival_id),
-              "status": status, "created_at": now_text(now), "title": _non_empty(title, "title"),
-              "target_claim": _non_empty(target_claim, "target_claim"),
-              "opposing_fids": _require_active_facts(topic, opposing_fids, "opposing_fids", non_empty=True)}
-    _commit_new(topic, meta, "R", records, record, now)
+    records = read_records(topic, kind)
+    record = {"schema_version": SCHEMA_VERSION, "id": _allocate_id(meta, records, kind, explicit),
+              "status": STATUS_ACTIVE, "created_at": now_text(now), **fields}
+    _commit_new(topic, meta, kind, records, record, now)
     return record
+
+
+def _batch_fields(topic, item, rows, facts):
+    if not isinstance(item, dict):
+        raise ValueError("項目はオブジェクトで指定")
+    fields = item.copy()
+    kind = fields.pop("kind", "fact")
+    if kind == "fact":
+        return "F", _fact_fields(topic, rows=rows, **fields)
+    if kind == "derived":
+        for alias, key in (("formula", "expr"), ("value", "expected"), ("claim", "label")):
+            if alias in fields:
+                if key in fields:
+                    raise ValueError(f"{alias} と {key} が重複")
+                fields[key] = fields.pop(alias)
+        return "D", _derived_fields(facts, **fields)
+    if kind == "assumption":
+        return "A", _assumption_fields(facts, fields.pop("text"), **fields)
+    if kind == "rival":
+        refs = fields.pop("refs") if "refs" in fields else fields.pop("evidence")
+        return "R", _rival_fields(facts, fields.pop("text"), refs, **fields)
+    raise ValueError(f"不明な kind: {kind}")
+
+
+def _record_key(record):
+    ignored = {"id", "created_at", "schema_version", "omission_warnings"}
+    return json.dumps({k: v for k, v in record.items() if k not in ignored}, sort_keys=True, allow_nan=False)
+
+
+@_locked
+def add_batch(topic: Path, items: list, *, jsonl=False) -> dict:
+    meta = load_meta(topic)
+    records = {k: read_records(topic, k) for k in "FDAR"}
+    facts = {r["id"]: r for r in records["F"] if r["status"] == STATUS_ACTIVE}
+    rows = saved_rows_by_file(topic)
+    known = {(k, _record_key(r)): r["id"] for k in records for r in records[k] if r["status"] != STATUS_TOMBSTONE}
+    added, skipped, errors = [], [], []
+    for index, item in enumerate(items, 1):
+        try:
+            if jsonl:
+                item = strict_json_loads(item, decimals=True)
+            kind, fields = _batch_fields(topic, item, rows, facts)
+            fields.setdefault("status", STATUS_ACTIVE)
+            key = (kind, _record_key(fields))
+            if key in known:
+                skipped.append(known[key])
+                continue
+            identifier = _allocate_id(meta, records[kind], kind, None)
+            record = {"schema_version": SCHEMA_VERSION, "id": identifier, "created_at": now_text(), **fields}
+            records[kind].append(record)
+            known[key] = identifier
+            meta["high_water"][kind] = _id_number(identifier)
+            if kind == "F":
+                facts[identifier] = record
+            added.append(identifier)
+        except (KeyError, TypeError, ValueError, OSError, ArithmeticError) as exc:
+            errors.append({"index": index, "reason": str(exc)})
+    if errors:
+        return {"ok": False, "errors": errors, "added": [], "skipped_existing": []}
+    if added:
+        changed = list(dict.fromkeys(i[0] for i in added))
+        before = {name: read_ledger_bytes(topic, name) for name in [META_FILE, *(KIND_FILES[k] for k in changed)]}
+        try:
+            _write_meta(topic, meta, None)
+            for kind in changed:
+                _write_records(topic, kind, records[kind])
+        except (OSError, ValueError):
+            for name, previous in reversed(before.items()):
+                path = _ledger_file(topic, name)
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                elif path.read_bytes() != previous:
+                    _core.atomic_write_bytes(path, previous)
+            raise
+    return {"ok": True, "added": added, "skipped_existing": skipped,
+            "counts": {"added": len(added), "skipped_existing": len(skipped)}}
 
 
 # ---------------------------------------------------------------------------
@@ -1103,7 +1166,7 @@ def _verify_derived(derived: list[dict], facts: dict[str, dict], rep: _Report) -
     for record in derived:
         if _verify_tombstone_shape(record, rep):
             continue
-        spec = {k: record.get(k) for k in ("expr", "inputs", "round_digits", "expected")}
+        spec = {k: record.get(k) for k in ("expr", "inputs", "round_digits", "expected", "tolerance")}
         computed, exact, problems = evaluate_spec(spec, facts)
         rep.errors += [f"{record.get('id')}: {p}" for p in problems]
         for key, value in (("computed", computed), ("exact", exact)):
@@ -1161,13 +1224,9 @@ def verify_ledger(topic: Path) -> dict:
 
 
 def ledger_hashes(topic: Path) -> dict[str, str]:
-    """台帳と実験の記録の各ファイルの SHA-256 と、いまの sources/ のスナップショット。監査の束（W5）に使う。
-
-    実験の記録（experiments.jsonl・experiments-meta.json）も含めるため、監査の受領証を出したあとに実験の結果を
-    書き換えると束がずれる。ファイルが無いときは "absent"（空ファイルのハッシュと区別するため）。
-    """
+    """台帳の各ファイルの SHA-256 と sources/ のスナップショット。"""
     out = {}
-    for name in BUNDLED_FILES:
+    for name in LEDGER_FILES:
         data = read_ledger_bytes(topic, name)
         out[name] = "absent" if data is None else hashlib.sha256(data).hexdigest()
     out["sources_snapshot"] = _core.sources_snapshot(Path(os.path.realpath(topic)) / corpus.SOURCES_DIR)
@@ -1191,6 +1250,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--question", required=True)
     p.add_argument("--gear", type=int, default=3)
     p.add_argument("--allowed-term", action="append", default=[])
+    p = command("add-batch", "JSON 配列または JSONL を一括登録する")
+    p.add_argument("--file", default="-")
+    p.add_argument("--json", action="store_true")
     p = command("add-fact", "事実を追加する")
     p.add_argument("--file", required=True)
     p.add_argument("--line", type=int, required=True)
@@ -1236,6 +1298,13 @@ def _run(args: argparse.Namespace) -> object:
     cmd = args.command
     if cmd == "init":
         return init_ledger(topic, args.question, gear=args.gear, allowed_terms=args.allowed_term)
+    if cmd == "add-batch":
+        text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text(encoding="utf-8-sig")
+        jsonl = not text.lstrip().startswith("[")
+        items = [line for line in text.splitlines() if line.strip()] if jsonl else strict_json_loads(text, decimals=True)
+        if not items:
+            raise ValueError("一括登録の入力が空")
+        return add_batch(topic, items, jsonl=jsonl)
     if cmd == "add-fact":
         return add_fact(topic, file=args.file, line=args.line, end=args.end, text=args.text, claim=args.claim,
                         fact_id=args.fact_id, origin=args.origin)
@@ -1262,10 +1331,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         result = _run(args)
     except (ValueError, OSError) as exc:
-        print(f"失敗: {type(exc).__name__}: {exc}", file=sys.stderr)
+        if args.command == "add-batch" and args.json:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False))
+        else:
+            print(f"失敗: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
-    return 1 if args.command == "verify" and not result["ok"] else 0
+    return 1 if args.command in ("verify", "add-batch") and not result["ok"] else 0
 
 
 if __name__ == "__main__":

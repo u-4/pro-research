@@ -309,7 +309,11 @@ def effective_plan(settings: dict[str, Any], runtime: str) -> str:
     return PLANS[provider][-1] if is_conserving(settings, provider) else plan or "portable"
 
 
-def parse_tracks_from_authority_map(path: Path | None, explicit_tracks: list[str]) -> list[dict[str, str]]:
+DISCONFIRMING = re.compile(r"反証|反対|(?<![障阻災妨])害|回収|早期中止|非劣性|矛盾|不一致|(?<![a-z])(?:safety|harm|rival|counter|disconfirm)", re.I)
+
+
+def parse_tracks_from_authority_map(path: Path | None, explicit_tracks: list[str], *,
+                                    fallback: bool = True) -> list[dict[str, str]]:
     tracks: list[dict[str, str]] = []
     for item in explicit_tracks:
         parts = item.split(":", 2)
@@ -323,18 +327,20 @@ def parse_tracks_from_authority_map(path: Path | None, explicit_tracks: list[str
         return tracks
     if path and path.is_file():
         text = path.read_text(encoding="utf-8", errors="ignore")
-        blocks = re.findall(r"-\s*(?:id|track|row|axis)\s*:\s*([^\n]+)(?:\n(?:[ \t]+[^\n]+))*", text)
-        if blocks:
-            for idx, line in enumerate(re.finditer(r"-\s*(?:id|track|row|axis)\s*:\s*([^\n]+)((?:\n[ \t]+[^\n]+)*)", text), 1):
-                tid = line.group(1).strip().strip("'\"")
-                body = line.group(2)
-                kind = "disconfirming" if re.search(r"反証|反対|害|有害|回収|早期中止|非劣性|safety|harm|rival|counter", tid + body, re.I) else "literature"
-                if re.search(r"PMDA|電子添文|厚労省|公的|償還|支払基金|regulatory|label", tid + body, re.I):
-                    kind = "regulatory"
-                summary_match = re.search(r"(?:question|condition|target|summary|title|論点|条件)\s*:\s*([^\n]+)", body)
-                summary = summary_match.group(1).strip().strip("'\"") if summary_match else tid
-                tracks.append({"id": f"stage2a_{idx}_{tid[:24]}", "kind": kind, "summary": summary})
-    if not tracks:
+        pattern = (r"(?m)^([ \t]*)-[ \t]*\{?[ \t]*(?:id|track|row|axis|question)[ \t]*:[ \t]*([^#,\}\s][^,\}\n]*)"
+                   r"((?:[,\}][^\n]*)?(?:\n\1[ \t]+[^\n]+)*)")
+        for idx, line in enumerate(re.finditer(pattern, text), 1):
+            tid = line.group(2).strip().strip("'\"")
+            if not tid or tid in ("null", "[]", "{}"):
+                continue
+            body = line.group(3)
+            kind = "disconfirming" if DISCONFIRMING.search(tid + body) else "literature"
+            if re.search(r"PMDA|電子添文|厚労省|公的|償還|支払基金|regulatory|label", tid + body, re.I):
+                kind = "regulatory"
+            summary_match = re.search(r"(?:question|condition|target|summary|title|論点|条件)\s*:\s*([^\n]+)", body)
+            summary = summary_match.group(1).strip().strip("'\"") if summary_match else tid
+            tracks.append({"id": f"stage2a_{idx}_{tid[:24]}", "kind": kind, "summary": summary})
+    if not tracks and fallback:
         tracks = [
             {"id": "stage2a_track1_primary", "kind": "literature", "summary": "主要比較試験・系統的レビューと2段階引用遡及および原文保存"},
             {"id": "stage2a_track2_domestic", "kind": "regulatory", "summary": "国内電子添文・公的指針・適応外および償還条件の原文保存"},
@@ -515,7 +521,7 @@ def build_routing_plan(
         "worker": worker_spec,
         "reviewer": review_spec,
         "dispatch_guide": dispatch_guide,
-        "worker_golden_rule": "収集ワーカーは自分の言葉で結論を要約して返さず、必ずsources/への原文保存とledger.py add-factによる行番号つき逐語登録および数値不一致シグナルだけを返す。",
+        "worker_golden_rule": "収集ワーカーは自分の言葉で結論を要約して返さず、必ずsources/への原文保存とledger.py add-batchによる行番号つき逐語登録（1件ならadd-fact）および数値不一致シグナルだけを返す。",
         "stages": stages,
     }
 

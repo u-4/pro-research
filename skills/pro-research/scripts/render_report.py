@@ -880,14 +880,38 @@ def publish(staged, dest):
             raise
 
 
+def is_work_dir(report_path_or_dir):
+    path = Path(report_path_or_dir)
+    return path.is_dir() or any(
+        (path.parent / name).exists() for name in ("ledger", "authority-map.yaml", "intake.yaml"))
+
+
+def require_verified(work, sha):
+    import verify_work
+
+    try:
+        result = research_bridge.read_json(work / "verification.json")
+    except (OSError, ValueError):
+        result = {}
+    if (result.get("ok") is not True or result.get("report_sha256") != sha
+            or result.get("input_hashes") != verify_work.input_hashes(work)):
+        result = verify_work.verify_work(work, offline=True, refresh_biblio=False)
+    if not result["ok"]:
+        raise ValueError("\n".join(result["errors"]))
+    if result["report_sha256"] != sha:
+        raise ValueError("検証中に report.md が変わりました。再検証してください")
+    return result
+
+
 class Delivery:
-    def __init__(self, path, title):
+    def __init__(self, path, title, *, verify=False):
         self.path, self.work = path, path.parent
         self.raw = path.read_bytes()
+        self.sha = digest(self.raw)
+        self.verification = require_verified(self.work, self.sha) if verify else None
         self.source = self.raw.decode("utf-8-sig")
         if not self.source.strip():
             raise ValueError("原稿が空です")
-        self.sha = digest(self.raw)
         self.view = Report(self.source)
         if self.view.missing:
             raise ValueError("節リンクの移動先を確認できません")
@@ -1007,7 +1031,7 @@ class Delivery:
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("source", type=Path)
     parser.add_argument("--format", action="append", default=[])
     parser.add_argument("--out", type=Path)
@@ -1019,6 +1043,7 @@ def main():
     parser.add_argument("--gdocs-bin", default=google_binary("gdocs"))
     parser.add_argument("--gdrive-bin", default=google_binary("gdrive"))
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--allow-unverified", action="store_true", help="未検証の作業原稿を試しに変換する")
     args = parser.parse_args()
     aliases = {"markdown": "md", "マークダウン": "md", "google-doc": "gdoc", "googledoc": "gdoc",
                "googleドキュメント": "gdoc", "グーグルドキュメント": "gdoc"}
@@ -1029,15 +1054,17 @@ def main():
         parser.error("--format html|md|pdf|gdoc を指定してください")
     if args.verify_doc_id is not None and "gdoc" not in formats:
         parser.error("--verify-doc-idには--format gdocが必要です")
-    path = args.source.expanduser().resolve()
+    source = args.source.expanduser()
+    path = source.resolve()
+    verify = not args.allow_unverified and (is_work_dir(source) or is_work_dir(path))
     if path.is_dir():
         path = path / "report.md"
     delivery, error = None, ""
     try:
-        if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".md":
+        if source.is_symlink() or path.is_symlink() or not path.is_file() or path.suffix.lower() != ".md":
             raise ValueError("report.mdまたは原稿のあるフォルダを指定してください")
         with _core.topic_lock(path.parent / ".delivery.lock", timeout=120):
-            delivery = Delivery(path, args.title)
+            delivery = Delivery(path, args.title, verify=verify)
             with tempfile.TemporaryDirectory(dir=path.parent) as directory:
                 tmp = Path(directory)
                 for kind in formats:
@@ -1057,9 +1084,14 @@ def main():
         if delivery and delivery.manifest.get("pending_gdoc"):
             error += " Googleでの作成結果は未確認です。再作成せずDriveで照合してください"
     outputs = delivery.results if delivery else {}
+    if error and args.json and verify:
+        print(error, file=sys.stderr)
     if args.json:
-        print(json.dumps(dict(ok=not error, outputs=outputs, error=error,
-                              missing_anchors=delivery.view.missing if delivery else []), ensure_ascii=False))
+        payload = dict(ok=not error, outputs=outputs, error=error,
+                       missing_anchors=delivery.view.missing if delivery else [])
+        if delivery and delivery.verification:
+            payload["pubmed_live_verify"] = ((delivery.verification.get("gates") or {}).get("bibliography") or {}).get("pubmed_live_verify")
+        print(json.dumps(payload, ensure_ascii=False))
     else:
         for item in outputs.values():
             print(item.get("url") or item["path"])

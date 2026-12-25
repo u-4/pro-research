@@ -18,7 +18,6 @@ import argparse
 import dataclasses
 import html
 import http.client
-import io
 import json
 import os
 import random
@@ -2654,9 +2653,7 @@ def append_search_logs(
     round_num: int,
     route: str | None = None,
 ) -> int:
-    """DBごとの検索結果を digest.normalize_record で検証したうえで queries.jsonl に一括追記する。"""
-    import digest  # --log 使用時のみ遅延読み込みする
-
+    """DBごとの検索結果を _core.normalize_query_record で検証したうえで queries.jsonl に一括追記する。"""
     real_topic = _ensure_safe_topic_dir(topic)
     err_by_db = {str(e["where"]): e for e in report.provider_errors}
     skip_by_db = {str(s["where"]): s for s in report.skipped_dbs}
@@ -2670,7 +2667,13 @@ def append_search_logs(
             "method": f"scholar:{db_id}",
             "query": sent,
             "hits": report.per_db_hits.get(db_id, []),
+            "at": report.searched_at,
+            "provider_status": report.provider_statuses.get(db_id, "unknown"),
+            "request_urls": report.request_urls.get(db_id, []),
+            "limits": dict(report.limits),
         }
+        if db_id in report.totals:
+            raw_rec["total"] = report.totals[db_id]
         if route is not None and route.strip():
             raw_rec["route"] = route.strip()
         if db_id in err_by_db:
@@ -2686,17 +2689,9 @@ def append_search_logs(
                 "note": f"skipped_no_appid: {redact_free_text(skip_by_db[db_id].get('note', ''))}",
             }]
 
-        normalized = digest.normalize_record(raw_rec, None, None)
-        # digest.py / corpus.py は未知キーを無視し、biblio.py prisma が完全な探索戦略・制限・日時を機械復元するのに使う。
-        normalized["at"] = report.searched_at
-        normalized["provider_status"] = report.provider_statuses.get(db_id, "unknown")
-        normalized["request_urls"] = [_core.redact_logged_url(u) for u in report.request_urls.get(db_id, [])]
-        normalized["limits"] = dict(report.limits)
-        if db_id in report.totals:
-            normalized["total"] = report.totals[db_id]
-        records_to_append.append(normalized)
+        records_to_append.append(_core.normalize_query_record(raw_rec))
 
-    return digest.append_records(real_topic, records_to_append)
+    return _core.append_query_records(real_topic, records_to_append)
 
 
 # ---------------------------------------------------------------------------

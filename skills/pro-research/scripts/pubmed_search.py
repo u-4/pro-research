@@ -3,29 +3,7 @@
 """
 pubmed_search.py  ―  決定論的 PubMed 取得ツール
 
-変更（2026-10-26）:
-  前身の版から、--quote と --note を繰り返し渡せるようにし、
-  同じ PMID の複数の文をすべて照合し、--quote を使ったのに文の無い PMID は
-  書き込まず終了コード 5 を返すようにした（以前は最後の --quote だけが使われ、
-  残りの PMID が引用なしで黙って書き込まれた）。
-
-目的:
-  codex（や Claude）に PubMed E-utilities を叩く Python を毎回書かせると、
-  PowerShell エスケープ・パスのスペース・429 レート制限・XML パース失敗で
-  トークンを浪費して flailing する。その配管をこの 1 ファイルに固定し、
-  呼び出し側は「検索語の設計」と「論文の選別」だけを行えばよいようにする。
-
-LLM 側にしてほしいこと（このスクリプトがやらないこと）:
-  - 主張(claim)に最適な PubMed 検索語(query)を考える
-  - 返ってきた候補から、文脈に合う論文を選ぶ（--peek で一覧を見て --keep で確定）
-  - 各論文の whats_interesting（なぜ選んだか）を --note で渡す
-
-このスクリプトがやること（LLM にやらせない配管）:
-  - esearch でヒット件数を先に確認（0件/多すぎを早期に検知）
-  - efetch で書誌(著者/誌名/巻号頁/年/DOI/abstract)を「実取得」→ 捏造ゼロ
-  - NCBI API キーの読み込み（env か .secrets/ファイル）と適切なレート制御
-  - 429 / 5xx / タイムアウトへの指数バックオフ再試行
-  - 文字コード(UTF-8)・CSV スキーマ・DOI/PMID 重複排除
+検索結果を表示し、選定理由と抄録で照合した引用を PMID ごとに保存する。
 
 使い方:
   # 1) 候補を覗く（書き込みなし。stdout に一覧）
@@ -56,7 +34,7 @@ LLM 側にしてほしいこと（このスクリプトがやらないこと）:
 
 CSV 列:
   PubMed_ID, Author, Year, Title, Journal, Volume, Issue, Pages, doi, abstract,
-  whats_interesting1, whats_interesting2, whats_interesting3, whats_interesting4, whats_interesting5
+  whats_interesting1〜5（旧形式）, Selection_Reasons, Verified_Quotes
 """
 
 import argparse
@@ -65,6 +43,7 @@ import difflib
 import http.client
 import io
 import os
+from pathlib import Path
 import re
 import sys
 import time
@@ -87,7 +66,7 @@ FIELDNAMES = [
     "PubMed_ID", "Author", "Year", "Title", "Journal", "Volume", "Issue",
     "Pages", "doi", "abstract",
     "whats_interesting1", "whats_interesting2", "whats_interesting3",
-    "whats_interesting4", "whats_interesting5",
+    "whats_interesting4", "whats_interesting5", "Selection_Reasons", "Verified_Quotes",
 ]
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -327,12 +306,6 @@ def parse_quotes(spec):
     return quotes
 
 
-def quote_tag(text):
-    field = io.StringIO(newline="")
-    csv.writer(field, quoting=csv.QUOTE_ALL, lineterminator="").writerow([text])
-    return '｜原文:' + field.getvalue()
-
-
 def tagged_quotes(note):
     # Split only at the reserved marker. A closing quote followed by a space
     # can be part of a sentence. Older files did not escape inner quotes.
@@ -348,10 +321,23 @@ def tagged_quotes(note):
         yield rows[0][0] if len(rows) == 1 and len(rows[0]) == 1 else value[1:-1]
 
 
+def annotations(row):
+    reasons = (row.get("Selection_Reasons") or "").split(" || ")
+    quotes = (row.get("Verified_Quotes") or "").split(" || ") if row.get("Verified_Quotes") else []
+    for col in FIELDNAMES[10:15]:
+        note = row.get(col) or ""
+        reasons.append(note.partition(QUOTE_TAG)[0].strip())
+        quotes.extend(tagged_quotes(note))
+    return [r for r in reasons if r], list(dict.fromkeys(quotes))
+
+
 def verify_csv(path):
-    """refs CSV 内の ｜原文:"..." を、PubMed から抄録を取り直して全件照合する（最終チェック）。"""
+    """PubMed から抄録を取り直し、旧形式を含む全引用を照合する。"""
     with open(path, "r", encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f, strict=True))
+    if rows and "PubMed_ID" not in rows[0] and "PMID" in rows[0]:
+        for row in rows:
+            row["PubMed_ID"] = row["PMID"]
     if not rows or "PubMed_ID" not in rows[0]:
         print("[verify] 未検査: 行か PubMed_ID 列がありません")
         return 3
@@ -367,9 +353,7 @@ def verify_csv(path):
             problems.append(f"PMID {pmid}: 撤回論文。使わないか、--note に「撤回」と書いて採用理由を残す")
     for r in rows:
         pmid = r.get("PubMed_ID", "")
-        qs = []
-        for col in FIELDNAMES[10:]:
-            qs.extend(tagged_quotes(r.get(col) or ""))
+        _, qs = annotations(r)
         if not qs:
             noquote.append(pmid)
             continue
@@ -407,53 +391,69 @@ def parse_notes(note, pmids):
         if not chunk or "=" not in chunk:
             continue
         pid, _, txt = chunk.partition("=")
-        notes[pid.strip()] = txt.strip()
-    return notes
+        notes.setdefault(pid.strip(), []).append(txt.strip())
+    return {p: " || ".join(values) for p, values in notes.items()}
 
 
-# ============================================================
-# CSV 追記（DOI / PMID 重複排除）
-# ============================================================
-def append_csv(out_path, records, notes):
-    existing = []
-    seen_doi, seen_pmid = set(), set()
-    if os.path.exists(out_path):
-        with open(out_path, "r", encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
-                existing.append(row)
-                if row.get("doi"):
-                    seen_doi.add(row["doi"].lower())
-                if row.get("PubMed_ID"):
-                    seen_pmid.add(row["PubMed_ID"])
-
-    added, skipped = [], []
-    for pmid, rec in records.items():
-        doi = (rec.get("doi") or "").lower()
-        if pmid in seen_pmid or (doi and doi in seen_doi):
-            # 既存 → 次の空き whats_interesting に選定理由を追記
-            for row in existing:
-                if row.get("PubMed_ID") == pmid or (doi and (row.get("doi") or "").lower() == doi):
-                    for col in FIELDNAMES[10:]:
-                        if not row.get(col):
-                            row[col] = notes.get(pmid, "")
-                            break
-                    break
-            skipped.append(pmid)
-            continue
-        row = {k: rec.get(k, "") for k in FIELDNAMES}
-        row["whats_interesting1"] = notes.get(pmid, "")
-        existing.append(row)
-        seen_pmid.add(pmid)
-        if doi:
-            seen_doi.add(doi)
-        added.append(pmid)
-
-    with open(out_path, "w", encoding="utf-8", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=FIELDNAMES)
-        w.writeheader()
-        for row in existing:
-            w.writerow({k: row.get(k, "") for k in FIELDNAMES})
+def append_csv(out_path, records, notes, quotes=None):
+    path = Path(out_path)
+    rows, added, skipped = {}, [], []
+    with _core.topic_lock(path.parent / f".{path.name}.lock"):
+        if path.is_symlink():
+            raise ValueError("CSV が symlink")
+        columns = FIELDNAMES.copy()
+        if path.exists() and path.stat().st_size:
+            with path.open(encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f, strict=True)
+                header = reader.fieldnames or []
+                if not {"PubMed_ID", "PMID"}.intersection(header) or len(set(header)) != len(header):
+                    raise ValueError("PubMed_ID 列がないか、列名が重複しています")
+                columns.extend(k for k in reader.fieldnames if k not in columns)
+                for row in reader:
+                    pid = row.get("PubMed_ID", row.get("PMID"))
+                    if not re.fullmatch(r"[1-9][0-9]*", pid or "") or None in row:
+                        raise ValueError(f"CSV の {reader.line_num} 行目を確認してください")
+                    row["PubMed_ID"] = pid
+                    if pid in rows:
+                        merge_annotations(rows[pid], row)
+                    else:
+                        rows[pid] = row
+        for pid, rec in records.items():
+            if not re.fullmatch(r"[1-9][0-9]*", pid):
+                raise ValueError("PMID が不正です")
+            (skipped if pid in rows else added).append(pid)
+            row = rows.setdefault(pid, {"PubMed_ID": pid})
+            if "PMID" in columns:
+                row["PMID"] = pid
+            for key in FIELDNAMES[:10]:
+                if not row.get(key):
+                    row[key] = rec.get(key, "")
+            merge_annotations(row, {"Selection_Reasons": notes.get(pid, ""),
+                                    "Verified_Quotes": " || ".join((quotes or {}).get(pid, []))})
+        output = io.StringIO(newline="")
+        writer = csv.DictWriter(output, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows.values())
+        _core.atomic_write_text(path, output.getvalue())
     return added, skipped
+
+
+def merge_annotations(row, other):
+    reasons, quotes = annotations(row)
+    more, extra = annotations(other)
+    row["Selection_Reasons"] = " || ".join(dict.fromkeys([*reasons, *more]))
+    row["Verified_Quotes"] = " || ".join(dict.fromkeys([*quotes, *extra]))
+
+
+def log_search(args, by, method, query, titles, **seen):
+    if args.log:
+        target = args.log.expanduser()
+        if target.suffix == ".jsonl" or target.is_file():
+            raise ValueError("--log にはファイルではなく作業フォルダを指定してください")
+        hits = [{"title": title, "url": f"https://pubmed.ncbi.nlm.nih.gov/{pid}/"} for pid, title in titles]
+        record = _core.normalize_query_record({"method": method, "query": query, "hits": hits, **seen,
+                                               "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, args.round, by)
+        _core.append_query_records(target, [record])
 
 
 def _fmt_candidate(rec, abstract_chars=320):
@@ -490,6 +490,8 @@ def main():
                          "抄録に無い PMID と、--quote を使ったのに文の無い PMID は書き込まない")
     ap.add_argument("--verify-csv", help="CSV 内の ｜原文:\"...\" を抄録と全件照合して終了")
     ap.add_argument("--selftest", action="store_true", help="接続/キーの自己診断")
+    ap.add_argument("--log", type=Path, help="検索記録を追記する作業フォルダ")
+    ap.add_argument("--round", type=int, default=1)
     args = ap.parse_args()
 
     # キーの状態を最初に明示
@@ -521,10 +523,12 @@ def main():
             pmids = [p.strip() for p in args.keep.split(",") if p.strip()]
             recs = efetch_many(pmids)
         elif args.query:
+            limits = {"year_from": args.mindate, "year_to": args.maxdate, "limit": args.retmax}
             cnt, ids = esearch(args.query, retmax=args.retmax, sort=args.sort,
                                mindate=args.mindate, maxdate=args.maxdate)
             sys.stderr.write(f"[esearch] ヒット {cnt} 件 / 取得 {len(ids)} 件: {args.query}\n")
             if cnt == 0:
+                log_search(args, "pubmed_search.py", "query", args.query, [], total=0, limits=limits)
                 print("[結果] ヒット 0 件。別の検索語で再試行を（同義語/MeSH/AND→OR/年指定の解除など）。")
                 sys.exit(3)
             if cnt > 2000:
@@ -533,6 +537,9 @@ def main():
             recs = efetch_many(ids)
         else:
             ap.error("--query か --keep のどちらかが必要です")
+        log_search(args, "pubmed_search.py", "keep" if args.keep else "query", args.keep or args.query,
+                   ((pid, rec.get("Title", "")) for pid, rec in recs.items()),
+                   **({} if args.keep else {"total": cnt, "limits": limits}))
     except Exception as e:
         print(f"[error] 取得失敗: {e}")
         sys.exit(1)
@@ -544,8 +551,6 @@ def main():
         print("[結果] 書誌を取得できませんでした。")
         sys.exit(3)
 
-    # 候補一覧（relevance 順を維持して表示）
-    order = (args.keep.split(",") if args.keep else None)
     items = list(recs.values())
     print(f"\n=== 候補 {len(items)} 件 ===")
     for rec in items:
@@ -559,7 +564,10 @@ def main():
         sys.exit(5 if args.keep and missing else 0)
 
     # --note / --quote は繰り返し渡せる（以前は最後の 1 つだけが使われ、残りが黙って捨てられた）
-    notes = parse_notes("; ".join(args.note) if args.note else None, list(recs.keys()))
+    notes, quotes = {}, {}
+    for note in args.note or []:
+        for pid, reason in parse_notes(note, recs).items():
+            notes[pid] = " || ".join(filter(None, (notes.get(pid), reason)))
     rejected, unquoted = [], []
     if args.quote:
         quotes = parse_quotes(" || ".join(args.quote))
@@ -568,19 +576,15 @@ def main():
             if not qs:
                 unquoted.append(pmid)
                 continue
-            tags, bad = [], False
+            bad = False
             for q in qs:
                 ok, reason = verify_quote(recs[pmid], q)
-                if ok:
-                    tags.append(quote_tag(q))
-                else:
+                if not ok:
                     bad = True
                     print(f"\n[quote ✗] PMID {pmid}: 引用が抄録と一致しない → 書き込まない\n"
                           f"    渡した文:「{q}」\n    {reason}")
             if bad:
                 rejected.append(pmid)
-            else:
-                notes[pmid] = (notes.get(pmid, "") + " " + " ".join(tags)).strip()
         for pmid in rejected + unquoted:
             recs.pop(pmid, None)
         if unquoted:
@@ -588,7 +592,10 @@ def main():
                   "（--quote を使うときは --keep の全 PMID に文を付ける）")
     else:
         sys.stderr.write("[warn] --quote なしで書き込みます。結論に使う文献は --quote で原文を照合してください。\n")
-    added, skipped = append_csv(args.out, recs, notes) if recs else ([], [])
+    try:
+        added, skipped = append_csv(args.out, recs, notes, quotes) if recs else ([], [])
+    except (OSError, ValueError, csv.Error) as exc:
+        sys.exit(f"[error] CSV を保存できません: {exc}")
     if recs:
         print(f"\n[CSV] {args.out} へ 追加 {len(added)} 件 / 既存追記 {len(skipped)} 件")
     else:

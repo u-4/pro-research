@@ -1358,11 +1358,91 @@ def strip_zero_width_for_id_check(text: str) -> str:
 # 7. URL 4状態・ID の検査・原子的な書き込み（v4 の W2 以降が共有する）
 # ---------------------------------------------------------------------------
 
-# URL の状態は一方向にしか進まない。後ろ2つは Core（取得を実行する側）だけが発行する。
-# ワーカーが「保存した」と申告しても、fetch-log.jsonl と実ファイルの裏付けが無ければ採らない
+def path_confined(path: Path, root: Path) -> bool:
+    """path の実体が root の実体の中にあるか（symlink と .. を解決したあとで見る）。"""
+    real_root = Path(os.path.realpath(root))
+    real = Path(os.path.realpath(path))
+    return real == real_root or real_root in real.parents
+
+
+QUERIES_FILE = "queries.jsonl"
+
+
+def append_query_records(topic: Path, records: list[dict]) -> int:
+    """検索の記録を queries.jsonl の末尾に足す。足した件数を返す。"""
+    topic.mkdir(parents=True, exist_ok=True)
+    locked_append_jsonl_batch(topic / QUERIES_FILE, records)
+    return len(records)
+
+
+def normalize_query_record(r: dict, round_: int | None = None, by: str | None = None) -> dict:
+    """形を確かめてそろえる。query と hits が無い記録は受け付けない（空振りは hits を空の配列で書く）。"""
+    if not isinstance(r, dict) or not isinstance(r.get("query"), str) or not r["query"].strip():
+        raise ValueError(f"query の無い記録: {json.dumps(r, ensure_ascii=False)[:80]}")
+    hits = r.get("hits")
+    if not isinstance(hits, list):
+        raise ValueError(f"hits が配列でない（空振りは []）: {r['query']}")
+    out_hits = []
+    for h in hits:
+        if not isinstance(h, dict) or not isinstance(h.get("url"), str):
+            raise ValueError(f"url の無いヒット: {r['query']}")
+        hit = {"title": str(h.get("title") or ""), "url": h["url"]}
+        if h.get("also"):
+            hit["also"] = [str(u) for u in h["also"]]
+        out_hits.append(hit)
+    rnd = r.get("round", round_)
+    if type(rnd) is not int:
+        raise ValueError(f"周（round）が整数でない: {r['query']}")
+    out = {"round": rnd, "by": str(r.get("by") or by or "不明"),
+           "method": str(r.get("method") or "WebSearch"), "query": r["query"], "hits": out_hits}
+    if r.get("route") is not None:
+        if not isinstance(r["route"], str):
+            raise ValueError(f"route が文字列でない: {r['query']}")
+        if r["route"].strip():
+            out["route"] = r["route"].strip()
+    if r.get("deadends") is not None:
+        out["deadends"] = normalize_deadends(r["deadends"], r["query"])
+    for key in ("at", "provider_status"):
+        if r.get(key) is not None:
+            if not isinstance(r[key], str):
+                raise ValueError(f"{key} が文字列でない: {r['query']}")
+            out[key] = r[key]
+    if r.get("request_urls") is not None:
+        if not isinstance(r["request_urls"], list) or not all(isinstance(u, str) for u in r["request_urls"]):
+            raise ValueError(f"request_urls が文字列配列でない: {r['query']}")
+        out["request_urls"] = [redact_logged_url(u) for u in r["request_urls"]]
+    if r.get("limits") is not None:
+        if not isinstance(r["limits"], dict):
+            raise ValueError(f"limits が辞書でない: {r['query']}")
+        out["limits"] = dict(r["limits"])
+    if r.get("total") is not None:
+        if type(r["total"]) is not int:
+            raise ValueError(f"total が整数でない: {r['query']}")
+        out["total"] = r["total"]
+    return out
+
+
+def normalize_deadends(raw, query: str) -> list[dict]:
+    """行き止まり（探したが無かった場所）の形を検査する。where が空の要素や、文字列でない項目は受け付けない。
+
+    黙って捨てると「探したのに記録が残らない」になり、後から同じ場所をまた探す無駄が出るため、型の誤りはエラーにする。
+    """
+    if not isinstance(raw, list):
+        raise ValueError(f"deadends が配列でない: {query}")
+    out = []
+    for d in raw:
+        if not isinstance(d, dict):
+            raise ValueError(f"deadends の要素がオブジェクトでない: {query}")
+        for key in ("where", "query", "note"):
+            if d.get(key) is not None and not isinstance(d[key], str):
+                raise ValueError(f"deadends の {key} が文字列でない: {query}")
+        if not str(d.get("where") or "").strip():
+            raise ValueError(f"deadends の where が空: {query}")
+        out.append({"where": d["where"], "query": d.get("query") or "", "note": d.get("note") or ""})
+    return out
+
+
 URL_STATES = ("candidate", "opened_unverified", "fetch_attempted", "saved_verified")
-WORKER_ALLOWED_URL_STATES = frozenset({"candidate", "opened_unverified"})
-CORE_ONLY_URL_STATES = frozenset({"fetch_attempted", "saved_verified"})
 
 # 段階ロードの文書の上限（UTF-8 のバイト数）。tests/test_docs.py が数える。
 # 「起動時に読む量」を機械で縛るのは、SKILL.md がバージョンを重ねるたびに肥っていくのを止めるため。
