@@ -16,18 +16,18 @@
 2. **総説から原著、付録や原データまで2段階でたどります。** 訂正・撤回、PMDA電子添文・審査報告書、厚労省通知、日米欧の回収情報を調べ、反証と有害事象を独立に点検します。
 3. **Python標準ライブラリで検証します。** `verify_work.py`が探索先、原文と台帳、主張表、書誌、報告書の出典と表現を照合します。PubMedの再照合には通信が必要です。検証に失敗すると変換を止めます。
 4. **論文の中身まで確かめる質問を作ります。** 公開資料で確定した事項は前提に置き、本文・原表・付録やUpToDateトピック本文を読むと判断が変わり得る論点に絞ります。OpenEvidenceとUpToDate Expert AI向けの【本文確認】と【総合調査】を日本語で用意します。`research_bridge.py`は個人情報などの混入を、`report_lint.py`は確認箇所のない短い質問を検査します。本人が送信し、回答で引用された原著へ戻ります。
-5. **結論を変える誤りを別の担当が点検します。** 親会話の履歴を渡さずに重大な誤り（Blocker）を探し、医学の報告は冒頭の「要約と推奨」に結論が逆転する例外を残した6節構成にします。独立レビューができないときは明記します。
-6. **検証済みの`report.md`を再調査せず4形式に変換します。** 既定のHTML、5列以上の広幅表のページをA4横に切り替える縦横混在PDF、Markdown、Googleドキュメントに対応します。認証済みのAntigravityでは直接作成し、未認証時やClaudeでは取込用MarkdownとHTMLを保存します。
+5. **結論を変える誤りを別の担当が点検します。** 親会話の履歴を渡さずに重大な誤り（Blocker）を探します。報告は最初の節に判断を置き、結論が逆転する例外もそこに残します。独立レビューができないときは明記します。
+6. **一般向け、技術向け、医学向けの報告と1枚図を作ります。** 概要、比較、根拠、出典を行き来するページ別HTMLが既定です。1ページのHTML、5列以上の広幅表のページをA4横に切り替える縦横混在PDF、Markdown、Googleドキュメントにも、再調査せずに変換します。1枚図（Visual Abstract）はHTMLか画像を選べ、描いた数値が保存した原文にあるかを検査します。Googleドキュメントは、認証済みのAntigravityでは直接作成し、未認証時やClaudeでは取込用MarkdownとHTMLを保存します。
 
 ## 参照した版
 
-- [MaryCache/imozuruの`e9088064ea1ad4bd714d65791c9619a1a856e14b`](https://github.com/MaryCache/imozuru/commit/e9088064ea1ad4bd714d65791c9619a1a856e14b)
+- [MaryCache/imozuruの`65f9067be23a07a82dbcd70dbc9fc67b9100302b`](https://github.com/MaryCache/imozuru/commit/65f9067be23a07a82dbcd70dbc9fc67b9100302b)
 - [MaryCache/imozuru-xの`47c964dcad4cc9fd972c9a8a4d2d0f7f50c81751`](https://github.com/MaryCache/imozuru-x/commit/47c964dcad4cc9fd972c9a8a4d2d0f7f50c81751)
 - [Weizhena/Deep-Research-skillsの`6ce38f60e3f8b22502c29873f96503a4e0c5addb`](https://github.com/Weizhena/Deep-Research-skills/commit/6ce38f60e3f8b22502c29873f96503a4e0c5addb)
 - [google-gemini/demolabの`19edd061dae1c4d792928177b7b8a16f0de8e7b6`](https://github.com/google-gemini/demolab/commit/19edd061dae1c4d792928177b7b8a16f0de8e7b6)
 - `medical-procurement-skills`の`4822bc020d7aeb69f2335cfdf3073473678d96a8`（u-4の非公開前身スキル、MIT全文は下掲）
 
-## MaryCache/imozuru v3.1
+## MaryCache/imozuru v3.2.1
 
 原文取得、検索、台帳と書誌の各スクリプトを収録しました。経路の検査と検索記録の処理を_core.pyにまとめました。_core.pyが書くファイルの権限を所有者に限定しました。分野の探し方を再構成しました。
 

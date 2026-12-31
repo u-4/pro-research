@@ -171,4 +171,5 @@ def main():
 
 if __name__ == "__main__":
     os.umask(0o077)
+    _core.ensure_utf8_stdio()
     main()

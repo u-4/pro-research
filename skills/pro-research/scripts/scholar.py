@@ -6,7 +6,7 @@
 CiNii Research）の横断検索と決定論的重複除去を受け持つ。
 
 使い方:
-    scholar.py search <query> [--db openalex,crossref,pubmed,s2,arxiv,jstage,cinii | --preset bio|neuro|humanities|ja|all]
+    scholar.py search <query> [--also <query> ...] [--db openalex,crossref,pubmed,s2,arxiv,jstage,cinii | --preset bio|neuro|humanities|ja|all]
                       [--year-from YYYY] [--year-to YYYY] [--limit N] [--oa-only]
                       [--topic <topic_dir>] [--log --round N [--route R1]]
                       [--timeout SEC] [--now ISO] [--json]
@@ -15,6 +15,7 @@ CiNii Research）の横断検索と決定論的重複除去を受け持つ。
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 import html
 import http.client
@@ -32,7 +33,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 from xml.parsers import expat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -499,11 +500,12 @@ class _ScholarTransport:
         deadline: float,
         sleep_fn: Callable[[float], None],
         monotonic_fn: Callable[[], float],
+        last_call_at: dict[str, float] | None = None,
     ) -> None:
         self._deadline = deadline
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
-        self._last_call_at: dict[str, float] = {}
+        self._last_call_at: dict[str, float] = {} if last_call_at is None else last_call_at
         self.totals: dict[str, int] = {}
         self.notes: dict[str, list[str]] = {}
 
@@ -610,13 +612,7 @@ class _ScholarTransport:
                 if self._monotonic() + wait >= self._deadline:
                     raise
                 self._sleep(wait)
-            except (TimeoutError, urllib.error.URLError) as e:
-                if not fetch._is_retryable_url_error(e) or attempt >= 1:
-                    raise
-                wait = min(MAX_RETRY_WAIT_SECONDS, 1.0 * random.uniform(0.5, 1.5))
-                if self._monotonic() + wait >= self._deadline:
-                    raise
-                self._sleep(wait)
+            # 時間切れは再試行しない。20 秒返事の無い相手をもう一度待つと、ほかの DB が終わっても全体が待たされる
         raise TimeoutError("API 再試行の上限に達した")
 
 
@@ -2196,8 +2192,89 @@ def deduplicate_records(
 # 横断検索公開 API・ファイル保存（candidates.jsonl / queries.jsonl）
 # ---------------------------------------------------------------------------
 
-def search_databases(
-    query: str,
+_SEARCHERS: dict[str, Callable[..., list[dict[str, object]]]] = {
+    "openalex": _search_openalex,
+    "crossref": _search_crossref,
+    "pubmed": _search_pubmed,
+    "s2": _search_s2,
+    "arxiv": _search_arxiv,
+    "jstage": _search_jstage,
+    "cinii": _search_cinii,
+}
+
+
+@dataclasses.dataclass
+class _Answer:
+    """1 つの DB が 1 つの検索式に返したもの。"""
+
+    status: str
+    records: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    problem: str = ""
+    http_status: int | None = None
+    urls: list[str] = dataclasses.field(default_factory=list)
+    total: int | None = None
+    notes: list[str] = dataclasses.field(default_factory=list)
+
+
+def _ask_database(
+    db_id: str,
+    queries: tuple[str, ...],
+    endpoint: _AllowedEndpoint,
+    base_url: str,
+    clock: dict[str, object],
+    *,
+    year_from: int | None,
+    year_to: int | None,
+    limit: int,
+    oa_only: bool,
+) -> list[_Answer]:
+    """1 つの DB に検索式を順に送る。間隔は DB ごとに守り、返事の無かった DB には続きを送らない。"""
+    options: dict[str, object] = {"year_from": year_from, "year_to": year_to, "limit": limit}
+    if db_id in ("openalex", "s2"):
+        options["oa_only"] = oa_only
+    if db_id == "cinii":
+        options["appid"] = os.environ.get("IMOZURU_CINII_APPID", "").strip()
+        if not options["appid"]:
+            return [_Answer("skipped_no_appid", problem=CINII_NO_APPID_HINT) for _ in queries]
+    answers: list[_Answer] = []
+    last_call_at: dict[str, float] = {}
+    silent = False
+    for query in queries:
+        if silent:
+            answers.append(_Answer("error", problem="前の検索式に返事が無かったため、この検索式は送っていない"))
+            continue
+        transport = _ScholarTransport(last_call_at=last_call_at, **clock)  # type: ignore[arg-type]
+        answer = _Answer("ok")
+        sent = query_for(db_id, query)
+        if sent != query:
+            answer.notes.append("この DB での検索式: " + sent)
+        try:
+            records = _SEARCHERS[db_id](transport, endpoint, base_url, sent, recorded_urls=answer.urls, **options)
+            answer.records = [r for r in records if r.get("is_oa") is True] if oa_only else records
+        except urllib.error.HTTPError as e:
+            answer.status, answer.http_status = "error", e.code
+            if db_id == "openalex" and e.code == 429 and not os.environ.get("IMOZURU_OPENALEX_API_KEY", "").strip():
+                answer.problem = f"HTTP 429 rate_limited（{OPENALEX_429_HINT}）"
+            else:
+                label = "rate_limited" if e.code == 429 else redact_free_text(e.reason or "http_error")
+                answer.problem = f"HTTP {e.code} {label}".strip()
+        except Exception as e:
+            answer.status = "error"
+            answer.problem = f"{type(e).__name__}: {redact_free_text(e)}"
+            silent = fetch._is_retryable_url_error(e)
+        answer.total = transport.totals.get(db_id)
+        answer.notes += transport.notes.get(db_id, [])
+        answers.append(answer)
+    return answers
+
+
+def search_databases(query: str, **options: object) -> SearchReport:
+    """1 つの検索式で横断検索する。引数は search_many と同じ。"""
+    return search_many((query,), **options)[0]  # type: ignore[arg-type]
+
+
+def search_many(
+    queries: tuple[str, ...] | list[str],
     *,
     dbs: tuple[str, ...] | list[str] = ALL_DBS,
     year_from: int | None = None,
@@ -2210,9 +2287,15 @@ def search_databases(
     base_urls: dict[str, str] | None = None,
     sleep_fn: Callable[[float], None] | None = None,
     monotonic_fn: Callable[[], float] = time.monotonic,
-) -> SearchReport:
-    """指定された学術DB群を横断検索し、部分障害を縮退記録したうえで重複除去済みの結果を返す。"""
-    clean_query = validate_search_query(query)
+) -> list[SearchReport]:
+    """指定された学術 DB 群に同時に問い合わせ、検索式ごとに、重複を除いた結果と DB ごとの成否を返す。
+
+    DB は互いを待たない。同じ DB の中では、決められた間隔を空けて検索式を順に送る。
+    結果の並びは、返事の速さによらず dbs の順にする。
+    """
+    clean_queries = tuple(dict.fromkeys(validate_search_query(q) for q in queries))
+    if not clean_queries:
+        raise ValueError("検索式を1つ以上指定する")
     selected_dbs = tuple(dict.fromkeys(dbs))
     if not selected_dbs:
         raise ValueError("検索対象の DB を1つ以上指定する")
@@ -2233,134 +2316,17 @@ def search_databases(
     searched_at = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
     effective_bases = {**BASE_URLS, **(base_urls or {})}
     endpoints = {db_id: _parse_allowed_endpoint(db_id, effective_bases[db_id]) for db_id in selected_dbs}
+    clock: dict[str, object] = {
+        "deadline": monotonic_fn() + timeout,
+        "sleep_fn": time.sleep if sleep_fn is None else sleep_fn,
+        "monotonic_fn": monotonic_fn,
+    }
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(selected_dbs)) as pool:
+        jobs = {db_id: pool.submit(_ask_database, db_id, clean_queries, endpoints[db_id], effective_bases[db_id], clock,
+                                   year_from=year_from, year_to=year_to, limit=limit, oa_only=oa_only)
+                for db_id in selected_dbs}
+        answers = {db_id: job.result() for db_id, job in jobs.items()}
 
-    transport = _ScholarTransport(
-        deadline=monotonic_fn() + timeout,
-        sleep_fn=time.sleep if sleep_fn is None else sleep_fn,
-        monotonic_fn=monotonic_fn,
-    )
-
-    all_raw: list[dict[str, object]] = []
-    per_db_hits: dict[str, list[dict[str, object]]] = {}
-    provider_statuses: dict[str, str] = {}
-    provider_errors: list[dict[str, object]] = []
-    skipped_dbs: list[dict[str, str]] = []
-    request_urls: dict[str, list[str]] = {}
-
-    for db_id in selected_dbs:
-        request_urls[db_id] = []
-        per_db_hits[db_id] = []
-
-        if db_id == "cinii":
-            cinii_appid = os.environ.get("IMOZURU_CINII_APPID", "").strip()
-            if not cinii_appid:
-                provider_statuses["cinii"] = "skipped_no_appid"
-                skipped_dbs.append({
-                    "where": "cinii",
-                    "status": "skipped_no_appid",
-                    "note": CINII_NO_APPID_HINT,
-                })
-                print(f"案内: {CINII_NO_APPID_HINT}", file=sys.stderr)
-                continue
-
-        base_url = effective_bases[db_id]
-        endpoint = endpoints[db_id]
-        db_query = query_for(db_id, clean_query)
-        if db_query != clean_query:
-            transport.note(db_id, "この DB での検索式: " + db_query)
-        try:
-            if db_id == "openalex":
-                db_records = _search_openalex(
-                    transport, endpoint, base_url, db_query,
-                    year_from=year_from, year_to=year_to, limit=limit, oa_only=oa_only,
-                    recorded_urls=request_urls[db_id],
-                )
-            elif db_id == "crossref":
-                db_records = _search_crossref(
-                    transport, endpoint, base_url, db_query,
-                    year_from=year_from, year_to=year_to, limit=limit,
-                    recorded_urls=request_urls[db_id],
-                )
-            elif db_id == "pubmed":
-                db_records = _search_pubmed(
-                    transport, endpoint, base_url, db_query,
-                    year_from=year_from, year_to=year_to, limit=limit,
-                    recorded_urls=request_urls[db_id],
-                )
-            elif db_id == "s2":
-                db_records = _search_s2(
-                    transport, endpoint, base_url, db_query,
-                    year_from=year_from, year_to=year_to, limit=limit, oa_only=oa_only,
-                    recorded_urls=request_urls[db_id],
-                )
-            elif db_id == "arxiv":
-                db_records = _search_arxiv(
-                    transport, endpoint, base_url, db_query,
-                    year_from=year_from, year_to=year_to, limit=limit,
-                    recorded_urls=request_urls[db_id],
-                )
-            elif db_id == "jstage":
-                db_records = _search_jstage(
-                    transport, endpoint, base_url, db_query,
-                    year_from=year_from, year_to=year_to, limit=limit,
-                    recorded_urls=request_urls[db_id],
-                )
-            elif db_id == "cinii":
-                db_records = _search_cinii(
-                    transport, endpoint, base_url, db_query,
-                    appid=os.environ.get("IMOZURU_CINII_APPID", "").strip(),
-                    year_from=year_from, year_to=year_to, limit=limit,
-                    recorded_urls=request_urls[db_id],
-                )
-            else:  # pragma: no cover
-                raise ValueError(f"未対応 DB: {db_id}")
-        except urllib.error.HTTPError as e:
-            provider_statuses[db_id] = "error"
-            if db_id == "openalex" and e.code == 429 and not os.environ.get("IMOZURU_OPENALEX_API_KEY", "").strip():
-                note = f"HTTP 429 rate_limited（{OPENALEX_429_HINT}）"
-                print(f"注意: {OPENALEX_429_HINT}", file=sys.stderr)
-            else:
-                label = "rate_limited" if e.code == 429 else redact_free_text(e.reason or "http_error")
-                note = f"HTTP {e.code} {label}".strip()
-            provider_errors.append({
-                "where": db_id,
-                "query": clean_query,
-                "http_status": e.code,
-                "note": note,
-            })
-            continue
-        except Exception as e:
-            provider_statuses[db_id] = "error"
-            provider_errors.append({
-                "where": db_id,
-                "query": clean_query,
-                "note": f"{type(e).__name__}: {redact_free_text(e)}",
-            })
-            continue
-
-        if oa_only:
-            db_records = [r for r in db_records if r.get("is_oa") is True]
-
-        provider_statuses[db_id] = "ok"
-        for rec in db_records:
-            prim = _core.redact_logged_url(str(rec["primary_url"]))
-            alsos = [
-                _core.redact_logged_url(u)
-                for u in chain.alternative_links(prim, list(rec.get("oa_urls") or []))  # type: ignore[arg-type]
-                if not _core.is_pirate_host(u)
-            ]
-            hit_entry: dict[str, object] = {
-                "title": sanitize_metadata_text(rec.get("title")),
-                "url": prim,
-            }
-            if alsos:
-                hit_entry["also"] = alsos
-            per_db_hits[db_id].append(hit_entry)
-        all_raw.extend(db_records)
-
-    candidates, dedup_stats = deduplicate_records(
-        all_raw, now=searched_at, round_num=round_num, query=clean_query
-    )
     limits: dict[str, object] = {
         "year_from": year_from,
         "year_to": year_to,
@@ -2368,21 +2334,92 @@ def search_databases(
         "limit": limit,
         "language": None,
     }
-    return SearchReport(
-        query=clean_query,
-        dbs=selected_dbs,
-        searched_at=searched_at,
-        candidates=candidates,
-        dedup_stats=dedup_stats,
-        provider_statuses=provider_statuses,
-        provider_errors=provider_errors,
-        skipped_dbs=skipped_dbs,
-        per_db_hits=per_db_hits,
-        request_urls=request_urls,
-        limits=limits,
-        totals=transport.totals,
-        notes=transport.notes,
-    )
+    reports = []
+    for number, query in enumerate(clean_queries):
+        mine = {db_id: answers[db_id][number] for db_id in selected_dbs}
+        candidates, dedup_stats = deduplicate_records(
+            [rec for answer in mine.values() for rec in answer.records], now=searched_at, round_num=round_num, query=query)
+        reports.append(SearchReport(
+            query=query,
+            dbs=selected_dbs,
+            searched_at=searched_at,
+            candidates=candidates,
+            dedup_stats=dedup_stats,
+            provider_statuses={db_id: answer.status for db_id, answer in mine.items()},
+            provider_errors=[{"where": db_id, "query": query,
+                              **({} if answer.http_status is None else {"http_status": answer.http_status}),
+                              "note": answer.problem} for db_id, answer in mine.items() if answer.status == "error"],
+            skipped_dbs=[{"where": db_id, "status": answer.status, "note": answer.problem}
+                         for db_id, answer in mine.items() if answer.status == "skipped_no_appid"],
+            per_db_hits={db_id: [_hit_entry(rec) for rec in answer.records] for db_id, answer in mine.items()},
+            request_urls={db_id: answer.urls for db_id, answer in mine.items()},
+            limits=limits,
+            totals={db_id: answer.total for db_id, answer in mine.items() if answer.total is not None},
+            notes={db_id: answer.notes for db_id, answer in mine.items() if answer.notes},
+        ))
+    return reports
+
+
+@dataclasses.dataclass(frozen=True)
+class NoticeCheck:
+    """DOI ごとの撤回などの告知。notices に無い DOI は、どちらの DB にも登録が無かったもの。"""
+
+    notices: dict[str, list[str]]
+    failed: list[str]
+
+
+def publication_notices(dois: Iterable[str], *, timeout: float = DEFAULT_TIMEOUT) -> NoticeCheck:
+    """DOI の撤回・懸念表明・訂正を Crossref に尋ね、そこに登録の無い DOI だけを OpenAlex に尋ねる。"""
+    asked = sorted({doi for raw in dois if (doi := fetch.normalize_doi(raw))})
+    transport = _ScholarTransport(deadline=time.monotonic() + timeout, sleep_fn=time.sleep, monotonic_fn=time.monotonic)
+    found: dict[str, list[str]] = {}
+    failed: list[str] = []
+
+    def ask(db_id: str, batch: list[str], params: dict[str, str]) -> list[dict[str, object]]:
+        if mailto := _validated_mailto():
+            params["mailto"] = mailto
+        url = f"{BASE_URLS[db_id].rstrip('/')}/works?{urllib.parse.urlencode(params)}"
+        payload = json.loads(transport.get_bytes(db_id, _parse_allowed_endpoint(db_id, BASE_URLS[db_id]), url))
+        rows = (payload.get("message") or {}).get("items") if db_id == "crossref" else payload.get("results")
+        if not isinstance(rows, list):
+            raise ValueError(f"{db_id} の応答に文献の一覧が無い")
+        return rows
+
+    def crossref(batch: list[str]) -> None:
+        for item in ask("crossref", batch, {"filter": ",".join(f"doi:{doi}" for doi in batch),
+                                            "select": "DOI,updated-by", "rows": str(len(batch))}):
+            found[fetch.normalize_doi(str(item.get("DOI") or ""))] = sorted({
+                _CROSSREF_NOTICES[u["type"]] for u in item.get("updated-by") or [] if u.get("type") in _CROSSREF_NOTICES})
+
+    def openalex(batch: list[str]) -> None:
+        params = {"filter": "doi:" + "|".join(batch), "select": "doi,is_retracted", "per-page": str(len(batch))}
+        if api_key := os.environ.get("IMOZURU_OPENALEX_API_KEY", "").strip():
+            params["api_key"] = api_key
+        for item in ask("openalex", batch, params):
+            found[fetch.normalize_doi(str(item.get("doi") or ""))] = ["撤回"] if item.get("is_retracted") is True else []
+
+    # 絞り込みの区切りに使う文字を含む DOI は、別の条件として読まれるので送らない（登録なしとして返る）
+    for db_id, look_up, separator in (("crossref", crossref, ","), ("openalex", openalex, "|")):
+        rest = [doi for doi in asked if doi not in found and separator not in doi]
+        try:
+            for start in range(0, len(rest), 40):
+                look_up(rest[start:start + 40])
+        except Exception as e:
+            failed.append(f"{db_id}（{type(e).__name__}: {redact_free_text(e)}）")
+    return NoticeCheck({doi: found[doi] for doi in asked if doi in found}, failed)
+
+
+def _hit_entry(rec: dict[str, object]) -> dict[str, object]:
+    prim = _core.redact_logged_url(str(rec["primary_url"]))
+    alsos = [
+        _core.redact_logged_url(u)
+        for u in chain.alternative_links(prim, list(rec.get("oa_urls") or []))  # type: ignore[arg-type]
+        if not _core.is_pirate_host(u)
+    ]
+    entry: dict[str, object] = {"title": sanitize_metadata_text(rec.get("title")), "url": prim}
+    if alsos:
+        entry["also"] = alsos
+    return entry
 
 
 def _norm_doi_only(rec: dict[str, object]) -> str | None:
@@ -2750,6 +2787,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     sp = sub.add_parser("search", help="キーワードで学術DBを横断検索する", allow_abbrev=False)
     sp.add_argument("query", nargs="+", help="検索式（複数語は空白で結合）")
+    sp.add_argument("--also", action="append", default=[], metavar="検索式",
+                    help="同じ条件で続けて調べる別の検索式（繰り返し可）。まとめると、DB ごとの間隔を守ったまま同時に進む")
     db_group = sp.add_mutually_exclusive_group()
     db_group.add_argument("--db", type=_parse_db_csv, default=None, help="検索対象DBのカンマ区切り")
     db_group.add_argument("--preset", choices=tuple(PRESETS.keys()), default=None, help="分野別DBプリセット")
@@ -2769,7 +2808,8 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _format_tsv_summary(report: SearchReport) -> str:
+def _format_tsv_summary(report: SearchReport, shown: set[str] | None = None) -> str:
+    """候補を 1 行ずつにする。shown に入っている文献は上の検索式で示したので、件数だけを書く。"""
     lines = [
         f"# scholar search query={report.query} raw={report.dedup_stats.raw_total} "
         f"unique={report.dedup_stats.unique_total} dedup={report.dedup_stats.duplicates_removed}"
@@ -2779,7 +2819,13 @@ def _format_tsv_summary(report: SearchReport) -> str:
         lines.append(sanitize_metadata_text(
             f"# {db_id}: {report.provider_statuses[db_id]} 取得 {len(report.per_db_hits[db_id])} / "
             f"該当 {report.totals.get(db_id, '不明')} {' / '.join(remarks)}"))
+    seen = 0
     for cand in report.candidates:
+        if shown is not None:
+            if cand["work_key"] in shown:
+                seen += 1
+                continue
+            shown.add(str(cand["work_key"]))
         dbs = ",".join(str(d) for d in (cand.get("found_in_dbs") or []))  # type: ignore[union-attr]
         oa_flag = "OA" if cand.get("is_oa") else "PAYWALL"
         year = cand.get("year") or ""
@@ -2789,6 +2835,8 @@ def _format_tsv_summary(report: SearchReport) -> str:
         url = str(cand.get("primary_url") or "")
         name = str(cand.get("expected_source_name") or "")
         lines.append("\t".join(sanitize_metadata_text(x) for x in (year, cited, oa_flag, dbs, name, title, url)))
+    if seen:
+        lines.append(f"# ほかに {seen} 件は、上の検索式の結果に示した文献と同じ")
     return "\n".join(lines)
 
 
@@ -2803,17 +2851,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.route is not None and ("\x00" in args.route or any(ord(c) in _BIDI_CODEPOINTS for c in args.route)):
         parser.error("--route に制御文字・双方向制御文字は使えない")
 
-    raw_query = " ".join(args.query)
     try:
-        clean_query = validate_search_query(raw_query)
+        queries = [validate_search_query(q) for q in (" ".join(args.query), *args.also)]
     except ValueError as e:
         parser.error(str(e))
 
     dbs = args.db if args.db is not None else PRESETS[args.preset or "all"]
 
     try:
-        report = search_databases(
-            clean_query,
+        reports = search_many(
+            queries,
             dbs=dbs,
             year_from=args.year_from,
             year_to=args.year_to,
@@ -2823,30 +2870,37 @@ def main(argv: list[str] | None = None) -> int:
             now=args.now,
             round_num=args.round_num,
         )
-        if args.topic is not None:
-            save_candidates(args.topic.expanduser(), report.candidates)
-        if args.log and args.topic is not None and args.round_num is not None:
-            append_search_logs(
-                args.topic.expanduser(),
-                report,
-                round_num=args.round_num,
-                route=args.route,
-            )
+        for report in reports:
+            if args.topic is not None:
+                save_candidates(args.topic.expanduser(), report.candidates)
+            if args.log and args.topic is not None and args.round_num is not None:
+                append_search_logs(
+                    args.topic.expanduser(),
+                    report,
+                    round_num=args.round_num,
+                    route=args.route,
+                )
     except (OSError, ValueError) as e:
         print(f"失敗: {type(e).__name__}: {redact_free_text(e)}", file=sys.stderr)
         return 1
 
+    for hint in dict.fromkeys(
+            [f"案内: {CINII_NO_APPID_HINT}" for r in reports if r.skipped_dbs]
+            + [f"注意: {OPENALEX_429_HINT}" for r in reports for e in r.provider_errors if OPENALEX_429_HINT in str(e["note"])]):
+        print(hint, file=sys.stderr)
     if args.json:
-        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        dicts = [report.to_dict() for report in reports]
+        print(json.dumps(dicts[0] if len(dicts) == 1 else dicts, ensure_ascii=False, indent=2))
     else:
-        print(_format_tsv_summary(report))
+        shown: set[str] = set()
+        print("\n\n".join(_format_tsv_summary(report, shown) for report in reports))
 
-    attempted = [st for st in report.provider_statuses.values() if st != "skipped_no_appid"]
+    attempted = [st for report in reports for st in report.provider_statuses.values() if st != "skipped_no_appid"]
     if attempted and all(st == "error" for st in attempted):
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(errors="replace")
+    _core.ensure_utf8_stdio()
     sys.exit(main())

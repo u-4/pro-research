@@ -447,7 +447,8 @@ def active_facts(topic: Path) -> dict[str, dict]:
 
 # 区切りの無い数・3桁区切りの数・小数。直前が数字・「.」「,」なら別の数の途中として取らない
 # 符号は、英数字の直後でないときだけ負号とする（「GPT-5」の「-」は語の中のハイフン）
-_NUMBER_ANY = re.compile(r"(?<![\d.])(?:(?<![A-Za-z0-9_])([-−]))?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)")
+# 「P = .03」のように、整数部の0を書かない雑誌がある。「Fig.5」の「.5」は数にしない
+_NUMBER_ANY = re.compile(r"(?<![\d.])(?:(?<![A-Za-z0-9_])([-−]))?((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|(?<![^\W\d_])\.\d+)")
 _NUMBER_LITERAL = re.compile(r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 SI_BYTE_UNITS = ("kB", "KB", "MB", "GB", "TB")
 IEC_BYTE_UNITS = ("KiB", "MiB", "GiB", "TiB")
@@ -826,6 +827,15 @@ def derived_values(record: dict, facts: dict[str, dict]) -> set[Decimal]:
         return {Decimal(computed), Decimal(exact)}
     except InvalidOperation:
         return set()
+
+
+def citable_numbers(topic: Path) -> dict[str, set[Decimal]]:
+    """活きた事実と派生式の ID ごとに、根拠にできる数。事実は抜き書きにある数、派生式は計算し直した値。"""
+    facts = active_facts(topic)
+    numbers = {fid: numbers_in_text(fact["text"]) for fid, fact in facts.items()}
+    numbers.update((record["id"], derived_values(record, facts)) for record in read_records(topic, "D")
+                   if record.get("status") == STATUS_ACTIVE and _is_id(record.get("id"), "D"))
+    return numbers
 
 
 @_locked
@@ -1341,5 +1351,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(errors="replace")
+    _core.ensure_utf8_stdio()
     sys.exit(main())

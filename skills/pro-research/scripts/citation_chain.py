@@ -252,7 +252,14 @@ def fulltext_pmc(pmcid, outdir, pmid):
     return path, pmids, dois, unresolved
 
 
-DOI_RE = re.compile(r"\b10\.\d{4,9}/[^\s\"<>]+", re.I)
+DOI_RE = re.compile(r"\b10\.[0-9]{4,9}/[^\s\"<>]+", re.I)
+
+
+def trim_doi(raw):
+    """文の句読点と閉じ括弧だけを外す。DOI の中で開いた括弧の閉じ側は残す。"""
+    while raw.endswith((".", ",", ";")) or any(raw.endswith(b) and raw.count(b) > raw.count(a) for a, b in ("()", "[]")):
+        raw = raw[:-1]
+    return raw
 
 
 def fulltext_pdf(url, outdir, pmid):
@@ -274,7 +281,7 @@ def fulltext_pdf(url, outdir, pmid):
                         ln, re.I):
             start = i  # 最後の見出しを採る（本文中の "References" 語に引っかからないよう）
     sect = "\n".join(lines[start:]) if start else ""
-    dois = list(dict.fromkeys(d.rstrip(".,;)]") for d in DOI_RE.findall(sect)))
+    dois = list(dict.fromkeys(trim_doi(d) for d in DOI_RE.findall(sect)))
     chunks = [c.strip() for c in re.split(r"\n\s*(?:\[?\d{1,3}[\].]|\d{1,3}\s)", sect) if len(c.strip()) > 30]
     unresolved = [" ".join(c.split())[:200] for c in chunks if not DOI_RE.search(c)]
     if not start:
@@ -517,5 +524,5 @@ def main():
 
 
 if __name__ == "__main__":
-    ps.utf8_console()
+    ps._core.ensure_utf8_stdio()
     main()

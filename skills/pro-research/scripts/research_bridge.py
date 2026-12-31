@@ -90,15 +90,19 @@ PRIVATE = {
     "メールアドレス": r"[\w.+%-]+@[\w.-]+\.[a-z]{2,}",
     "内部・限定公開の宛先": (r"smb://|https?://[^\s/.:\[]+(?:[:/\s]|$)|localhost|127\.\d+\.\d+\.\d+|192\.168\.\d|"
                     r"\[::1\]|\.ts\.net|[a-z]{2}hp\.jp|(?:drive|docs)\.google\.com|\.local(?:[/:\s]|$)"),
-    "国内制度・施設・私的資料": (r"PMDA|電子添文|添付文書|支払基金|国保中央会|審査情報提供事例|薬価|保険算定|"
-                        r"保険適用|レセプト|混合診療|医薬品副作用被害救済|Obsidian|"
-                        r"DPC|診療報酬|国内(?:の|での)?(?:承認|適応|薬事|保険|上限|用法)|"
+    "国内制度": (r"PMDA|電子添文|添付文書|支払基金|国保中央会|審査情報提供事例|薬価|保険算定|"
+                        r"保険適用|レセプト|混合診療|医薬品副作用被害救済|DPC|診療報酬|国内(?:の|での)?(?:承認|適応|薬事|保険|上限|用法)|"
                         r"日本(?:の|国内の|での)?(?:承認|適応|薬事|保険|医療保険)|厚労省|厚生労働省|中医協|"
-                        r"薬事承認|当院|当科|(?<![担該相])当(?:病院|医院|センター|施設|クリニック)|自施設|貴院|"
+                        r"薬事承認"),
+    "施設・私的資料": (r"Obsidian|院内(?:限定|専用|資料|の?マニュアル|手順)|当院|当科|(?<![担該相])当(?:病院|医院|センター|施設|クリニック)|自施設|貴院|"
                         r"本院[のでには]|(?:私|自分)の(?:勤務先|病院|施設|患者)|勤務先の(?:病院|施設|手順|規定)|"
                         r"[^\s、。]{2,}(?:病院|医療センター|クリニック|医院)の(?:記録|症例|データ|手順|プロトコル|カルテ)"),
     # MRN is also a nerve image, a DOB a breath test value, and a birthday a way to allocate patients: those need digits.
-    "患者識別情報": (r"患者\s*(?:ID|番号|氏名|名)|カルテ|診療録|病歴番号|受診番号|診察券|氏名|生年月日|"
+    # 空白は検索語の区切りにもなる。氏名の根拠は明示ラベルか人名への敬称とし、「患者さん・患者様」は除く。
+    "患者識別情報": (r"患者[-_\s]*(?:ID|番号|氏名|名)|患者\s*[:=]\s*[一-龯]{2,}|"
+                 r"患者\s+[一-龯]{2,}\s*[一-龯]+(?<!患者)(?:さん|様)|"
+                 r"[一-龯]{2,}\s*[一-龯]+(?<!患者)(?:さん|様)の(?:術前|術後|麻酔|手術)|"
+                 r"カルテ|診療録|病歴番号|受診番号|診察券|氏名|生年月日|"
                  r"(?:保険証|被保険者)の?番号|マイナンバー|〒|patient(?:['’]s)?\s*name\b|"
                  r"(?:患者|症例|patient|case)(?:さん|様|['’]s)?の?\s*(?:ID|番号|No\.?|number)[\s:=]*(?:は|is)?[\s:=]*\d{4}|"
                  r"\bMRN\b[\s:=]*(?:は|is|no\.?|番号)?[\s:=]*\d|(?:電話|TEL|携帯)(?:番号)?[\s:：]*\d[\d-]{7,}|"
@@ -119,11 +123,13 @@ PRIVATE = {
 }
 
 
-def check_public(field, raw):
+def check_public(field, raw, skip=()):
     value = unicodedata.normalize("NFKC", raw)
     value = unicodedata.normalize("NFKC", unquote(html.unescape(unquote(value))))
     visible = re.sub(r"[*_`~]", "", value)
     for category, pattern in PRIVATE.items():
+        if category in skip:
+            continue
         match = re.search(pattern, value, re.I) or re.search(pattern, visible, re.I)
         if match:
             raise ValueError(f"{field}の{match.start()+1}文字目に{category}があります。公開できる条件に直してください")
@@ -479,8 +485,7 @@ def main():
 
 if __name__ == "__main__":
     os.umask(0o077)
-    for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding="utf-8", errors="replace")
+    _core.ensure_utf8_stdio()
     try:
         sys.exit(main())
     except (OSError, ValueError) as error:

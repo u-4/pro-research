@@ -18,11 +18,14 @@ MODES = ("auto", "tiered", "uniform", "manual")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # Plans the settings file may name, highest first. conserveQuota selects the last one.
 PLANS = {"gemini": ("pro_ultra", "plus_free"), "claude": ("max", "pro"), "codex": ("pro", "plus")}
+PROVIDER_NAMES = {"gemini": "Antigravity", "claude": "Claude Code", "codex": "Codex"}
 
 # Used for every value the settings file does not give. Without a known plan the portable table applies.
 DEFAULT_SETTINGS: dict[str, Any] = {
     "plans": {},
     "conserveQuota": False,
+    "disabledProviders": [],
+    "providerOrder": [],
     "research": {
         "defaultMode": "tiered",
         "reviewTier": "deep",
@@ -215,6 +218,10 @@ def effort_setting(value: Any) -> bool:
     return set(given) <= set(PLANS) and all(isinstance(item, str) and item in EFFORTS for item in given.values())
 
 
+def providers_setting(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(name, str) and name in PLANS for name in value)
+
+
 RESEARCH_SETTINGS = {
     "defaultMode": one_of("tiered", "uniform", "manual"),
     "reviewTier": one_of("deep", "standard"),
@@ -253,6 +260,11 @@ def apply_settings(raw: dict[str, Any], settings: dict[str, Any]) -> None:
     else:
         settings["conserveQuota"] = True
         unusable("conserveQuota", conserve, "すべての契約で利用枠を節約します")
+    disabled = raw.get("disabledProviders", [])
+    # This one stops work on a contract that has ended, so an unreadable value never counts as "everything may be used".
+    settings["disabledProviders"] = disabled if providers_setting(disabled) else None
+    order = [raw.get("defaultProvider"), *(raw["fallback"] if isinstance(raw.get("fallback"), list) else ())]
+    settings["providerOrder"] = [name for name in order if providers_setting([name])]
     research = section("research")
     for key, usable in RESEARCH_SETTINGS.items():
         if key in research and usable(research[key]):
@@ -289,6 +301,38 @@ def load_shared_settings(explicit: str | None = None) -> tuple[dict[str, Any], s
 
 def runtime_to_provider(runtime: str) -> str:
     return {"agy": "gemini", "claude": "claude", "codex": "codex"}[runtime]
+
+
+def model_provider(model: str | None) -> str | None:
+    """Which provider owns an explicitly requested model ID or alias, or None if generic/unknown."""
+    if not model:
+        return None
+    low = model.strip().lower()
+    if low == "inherit":
+        return None
+    if re.match(r"^(?:claude|opus|sonnet|haiku|fable)(?:[-_ (\t]|$)", low):
+        return "claude"
+    if re.match(r"^(?:gpt|o[134]|codex|astra|sol|luna)(?:[-_ (\t]|$)", low):
+        return "codex"
+    if re.match(r"^(?:gemini|carbon|neon|helium|hydrogen|flash)(?:[-_ (\t]|$)", low):
+        return "gemini"
+    return None
+
+
+def usable_providers(settings: dict[str, Any]) -> list[str]:
+    """The providers that are not switched off, the preferred ones first."""
+    return [name for name in dict.fromkeys([*settings["providerOrder"], *PLANS]) if name not in settings["disabledProviders"]]
+
+
+def switched_off(settings: dict[str, Any], source: str, provider: str) -> str:
+    """Why this provider must not be used now, or an empty string."""
+    if settings["disabledProviders"] is None:
+        return f"設定ファイル`{source}`の`disabledProviders`を読めないため停止しました。{'、'.join(PLANS)}から選んだ配列に直してください"
+    if provider not in settings["disabledProviders"]:
+        return ""
+    others = "、".join(PROVIDER_NAMES[name] for name in usable_providers(settings))
+    return (f"{PROVIDER_NAMES[provider]}は設定`disabledProviders`で使わないことになっています。"
+            + (f"代わりに{others}の順に選び、同じ作業フォルダで続けてください" if others else "使える環境が残っていないため、設定を確かめてください"))
 
 
 def is_conserving(settings: dict[str, Any], provider: str) -> bool:
@@ -517,6 +561,7 @@ def build_routing_plan(
         "settings_source": settings_source,
         "warnings": warnings,
         "gemini_weekly_floor": float(research_cfg["geminiWeeklyFloor"]),
+        "other_runtimes": [PROVIDER_NAMES[name] for name in usable_providers({**DEFAULT_SETTINGS, **settings}) if name != provider],
         "lead": lead_spec,
         "worker": worker_spec,
         "reviewer": review_spec,
@@ -541,6 +586,7 @@ def render_routing_markdown(plan: dict[str, Any]) -> str:
         f"- 主担当モデル：{plan['lead']['label']}",
         f"- 収集分担モデル：{plan['worker']['label']}",
         f"- 独立レビュー担当：{plan['reviewer']['label']}",
+        f"- ほかに使える環境：{'、'.join(plan['other_runtimes']) or 'なし'}",
         f"- 呼び出し規約：{plan['dispatch_guide']}",
         f"- 分担品質規則：{plan['worker_golden_rule']}",
         *(f"- 注意：{warning}" for warning in plan["warnings"]),
@@ -1133,10 +1179,16 @@ def render_usage_markdown(actual: dict[str, Any]) -> str:
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
-    work_dir = Path(args.work_dir).resolve()
-    work_dir.mkdir(parents=True, exist_ok=True)
     runtime = detect_runtime() if args.runtime == "auto" else args.runtime
     settings, source = load_shared_settings(args.models_file)
+    checked_providers = [runtime_to_provider(runtime), *(p for m in (args.lead_model, args.worker_model, args.review_model)
+                                                         if (p := model_provider(m)))]
+    for provider_name in dict.fromkeys(checked_providers):
+        if reason := switched_off(settings, source, provider_name):
+            sys.stderr.write(reason + "\n")
+            return 2
+    work_dir = Path(args.work_dir).resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
     auth_map = Path(args.authority_map) if args.authority_map else (work_dir / "authority-map.yaml")
     tracks = parse_tracks_from_authority_map(auth_map if auth_map.is_file() else None, args.track or [])
     plan = build_routing_plan(
@@ -1162,8 +1214,11 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def cmd_quota_gate(args: argparse.Namespace) -> int:
-    settings, _ = load_shared_settings(args.models_file)
+    settings, source = load_shared_settings(args.models_file)
     sys.stderr.write("".join(f"注意：{warning}\n" for warning in settings["_warnings"]))
+    if reason := switched_off(settings, source, "gemini"):
+        sys.stderr.write(reason + "\n")
+        return 2
     if args.floor is None and re.search(r"設定ファイル`|`research`|geminiWeeklyFloor", "".join(settings["_warnings"])):
         sys.stderr.write("利用枠の下限を設定から読めないため停止しました。設定を直すか、--floorで指定してください。\n")
         return 2
@@ -1195,7 +1250,9 @@ def cmd_quota_gate(args: argparse.Namespace) -> int:
         sys.stderr.write("Geminiの週間残枠が結果にありません。Antigravityの画面で残りを確かめてください。\n")
         return 2
     if not ok:
-        sys.stderr.write(f"Antigravity週間残枠が下限{floor * 100:.0f}%未満のため停止しました。\n")
+        others = "、".join(PROVIDER_NAMES[name] for name in usable_providers(settings) if name != "gemini")
+        sys.stderr.write(f"Antigravity週間残枠が下限{floor * 100:.0f}%未満のため停止しました。"
+                         + (f"ほかに使える環境は{others}です。" if others else "") + "\n")
         return 4
     return 0
 
@@ -1285,4 +1342,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import _core
+    _core.ensure_utf8_stdio()
     sys.exit(main())

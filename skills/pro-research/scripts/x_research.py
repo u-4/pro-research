@@ -889,6 +889,9 @@ def main(argv=None, *, runner=None, fetch=None):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import _core
+    _core.ensure_utf8_stdio()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     sys.exit(main())
 

@@ -8,19 +8,24 @@
 論文だけでなく個人の発信も落とす。YouTube は字幕を `[分:秒] 文` の形で
 .md にする（場所を時刻で指せるように）。X はログインの壁で本文が取れないので、
 取りに行かずに FAIL を返す。PMC の記事ページは captcha で取れないので、
-同じ本文を Europe PMC の全文 XML から取り、見出し・段落ごとの行の .md にする。
+同じ本文を Europe PMC か NCBI の全文 XML から取り、見出し・段落ごとの行の .md にする。
 
 使い方:
     fetch.py <sources_dir> <name> <url> [--no-fallback] [--wayback] [--origin <URL|不明>] [--published <YYYY[-MM[-DD]]|不明>]
+    fetch.py batch <sources_dir> [<一覧のファイル>|-] [--jobs N] [--limit-seconds N] [--refresh] [--no-fallback]
 出力（標準出力に1行・タブ区切り）:
     OK   <name> <保存したファイル> <文字数> <先頭の一行>
     FAIL <name> <理由>
+batch は一覧の全件を同時に取る。一覧は1行に「名前<タブ>URL[<タブ>一次資料のURL[<タブ>公開日]]」（標準入力でもよい）。
+同じサイトには2件までにし、1件が長引いてもほかを待たせない。終わったものから1行ずつ出す。
+この調査で取得済みの URL は取り直さず、保存済みのファイルを示す（--refresh で取り直す）。
 --origin は二次資料から辿った一次資料の URL、--published は公開日。どちらも fetch-log.jsonl に記録する。
 --wayback は、本体が HTTP 404・410 のときだけ Internet Archive の保存版を取り直す（既定では使わない）。
 保存版は元のページと同じとは限らないため、取得元と保存時刻を記録に残す。
 指定が不正なら通信の前に終了コード 2 で止まる。
 """
 
+import argparse
 import bisect
 import codecs
 import contextlib
@@ -41,6 +46,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -1231,6 +1237,7 @@ class _TextExtractor(HTMLParser):
         elif self.skip:
             return
         elif tag in self.FOCUS:
+            self.handle_endtag("a")  # ヘッダーで閉じ忘れたリンクに、本文の段落を飲み込ませない
             self.focus += 1
         elif tag in self.HEADING:
             self._emit("\n\n" + self.HEADING[tag])
@@ -1267,6 +1274,7 @@ class _TextExtractor(HTMLParser):
         elif self.skip:
             return
         elif tag in self.FOCUS:
+            self.handle_endtag("a")
             self.focus = max(0, self.focus - 1)
         elif tag in self.HEADING or tag in self.BLOCK:
             self._end_cell(tag)
@@ -1608,6 +1616,14 @@ def pubmed_id(url: str) -> str | None:
 
 
 EUROPE_PMC_XML = "https://www.ebi.ac.uk/europepmc/webservices/rest/{}/fullTextXML"
+NCBI_PMC_XML = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&rettype=xml&retmode=xml&id={}"
+
+
+def _pmc_xml_urls(pmcid: str) -> dict[str, str]:
+    """PMC の論文1本の全文 XML を配る窓口と URL。片方が止まっても読めるように2つ持つ（2026-12-30 は Europe PMC が全論文で HTTP 500）。"""
+    return {"Europe PMC": EUROPE_PMC_XML.format(pmcid), "NCBI": NCBI_PMC_XML.format(pmcid[3:])}
+
+
 # 長い論文にも余裕を持たせつつ、小さな XML でメモリや再帰の上限を使い切らせない。
 JATS_MAX_ELEMENTS = 200_000
 JATS_MAX_DEPTH = 200
@@ -1778,12 +1794,18 @@ def pubmed_to_md(xml: bytes, url: str, xml_url: str) -> str:
 
 
 def jats_to_md(xml: bytes, url: str, xml_url: str, *, expected_doi: str | None = None) -> str:
-    """Europe PMC の全文 XML（JATS）を、見出し・段落ごとの行にした markdown にする。要約はしない。
+    """Europe PMC か NCBI の全文 XML（JATS）を、見出し・段落ごとの行にした markdown にする。要約はしない。
 
     XML をそのまま文字にすると、雑誌名・ID・著者が区切りなく1行目につながって読めなかった
     （2026-10-19 の試しで Dully 2021 など）。題名と書誌は頭の数行にまとめ、本文は行番号で指せる形にする。
     """
-    root = _xml_root(xml)
+    root, owner = _xml_root(xml), "Europe PMC"
+    if root.tag == "pmc-articleset":
+        # NCBI は、出版社が全文の配布を許していない論文でも、書誌と抄録だけの記事を返す
+        article, owner = root.find("article"), "NCBI"
+        if article is None or article.find("body") is None:
+            raise ValueError(_jats_flat(root.find("error")) or "配られている全文が無い")
+        root = article
     meta = root.find("front/article-meta")
     if meta is None:
         meta = ET.Element("article-meta")
@@ -1809,7 +1831,7 @@ def jats_to_md(xml: bytes, url: str, xml_url: str, *, expected_doi: str | None =
                                               _jats_flat(name.find("surname"))]))
                        if name is not None else _jats_flat(contrib.find("collab")))
     out = [f"# {_jats_flat(meta.find('title-group/article-title')) or url}", "", url,
-           f"本文: Europe PMC の全文 XML（{xml_url}）",
+           f"本文: {owner} の全文 XML（{xml_url}）",
            " / ".join(filter(None, [journal, year, ids.get("doi") and f"https://doi.org/{ids['doi']}",
                                     ids.get("pmcid")])),
            "著者: " + ", ".join(a for a in authors if a)]
@@ -2034,10 +2056,10 @@ def check_published(value: object) -> str:
     return v
 
 
-_DOI_CORE = re.compile(r"10\.\d{4,9}/[^\s?#\"'<>]+")
+_DOI_CORE = re.compile(r"10\.[0-9]{4,9}/[^\s?#\"'<>\x00-\x1f\x7f]+")
 _DOI_HOSTS = frozenset({"doi.org", "dx.doi.org"})
-_DOI_PATH = re.compile(r"/doi/(?:(?:abs|full|pdf|epdf|pdfdirect|book|figure)/)?(10\.\d{4,9}/[^\s?#]+)", re.I)
-_SPRINGER_DOI_PATH = re.compile(r"/(?:article|chapter|content/pdf)/(10\.\d{4,9}/[^\s?#]+)", re.I)
+_DOI_PATH = re.compile(r"/doi/(?:(?:abs|full|pdf|epdf|pdfdirect|book|figure)/)?(10\.[0-9]{4,9}/[^\s?#]+)", re.I)
+_SPRINGER_DOI_PATH = re.compile(r"/(?:article|chapter|content/pdf)/(10\.[0-9]{4,9}/[^\s?#]+)", re.I)
 
 
 def normalize_doi(raw: str) -> str:
@@ -2047,7 +2069,9 @@ def normalize_doi(raw: str) -> str:
     s = urllib.parse.unquote(raw.strip())
     s = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", s, flags=re.I)
     s = re.sub(r"^doi:\s*", "", s, flags=re.I)
-    s = s.strip().rstrip(".,;)/")
+    s = s.strip().rstrip(".,;/")
+    while s.endswith(")") and s.count(")") > s.count("("):  # 文の閉じ括弧だけを外す。「(pub2)」のような DOI の一部は残す
+        s = s[:-1].rstrip(".,;/")
     if not _DOI_CORE.fullmatch(s):
         return ""
     return s.lower()
@@ -2115,7 +2139,8 @@ def _oa_candidates_from_europepmc(
         version = "acceptedVersion" if item.get("authMan") == "Y" else "publishedVersion"
         if item.get("isOpenAccess") == "Y" and re.fullmatch(r"PMC\d+", item_pmcid):
             if not skip_jats_pmcid or item_pmcid != skip_jats_pmcid.upper():
-                candidates.append(("jats", EUROPE_PMC_XML.format(item_pmcid), "oa-europepmc-xml", version))
+                candidates += [("jats", xml_url, "oa-" + owner.lower().replace(" ", "") + "-xml", version)
+                               for owner, xml_url in _pmc_xml_urls(item_pmcid).items()]
         ft_list = ((item.get("fullTextUrlList") or {}).get("fullTextUrl")) or []
         for entry in ft_list:
             if not isinstance(entry, dict) or entry.get("availabilityCode") != "OA":
@@ -2359,6 +2384,15 @@ def _pdf_page_extras(saved: Path, kept: Path, text: str, meta: dict | None) -> t
     return (sidecar,)
 
 
+def jstage_overview_pdf(url: str) -> str | None:
+    """J-STAGE の概要ページ（…/_article）なら、対応する本文 PDF の URL を返す。"""
+    p = urllib.parse.urlsplit(url)
+    m = re.match(r"^(/article/.+)/_article(?:/.*)?$", p.path)
+    if (p.hostname or "").lower() != "www.jstage.jst.go.jp" or not m:
+        return None
+    return f"https://www.jstage.jst.go.jp{m.group(1)}/_pdf"
+
+
 def _discard(saved: Path | None, kept: Path | None) -> None:
     """取りかけの原文と、その付属のページ索引を消す。"""
     for p in (saved, kept):
@@ -2403,16 +2437,22 @@ def _hal_document_url(url: str) -> str | None:
     return f"https://{host}{p.path.rstrip('/')}/document"
 
 
-def _try_hal_document(
+def _is_hal(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == "hal.science" or host.endswith((".hal.science", ".archives-ouvertes.fr"))
+
+
+def _try_document_pdf(
     sources: Path,
     name: str,
     original_url: str,
     destination: Path,
+    doc_url: str | None,
+    via: str,
     *,
     meta: dict | None = None,
 ) -> int | None:
-    """HAL の記録ページが取れなかったとき、/document の PDF を取り直し、検証に通れば保存する。"""
-    doc_url = _hal_document_url(original_url)
+    """記録や概要のページの代わりに、その論文の PDF（doc_url）を取り、検証に通れば保存する。"""
     if doc_url is None or url_problem(doc_url):
         return None
     try:
@@ -2438,7 +2478,7 @@ def _try_hal_document(
         return None
     final = save_verified(saved, kept, destination, original_url, extras=_pdf_page_extras(saved, kept, text, meta))
     if meta is not None:
-        meta["via"] = "hal-document"
+        meta["via"] = via
         meta["resolved_url"] = doc_url
     print(f"OK\t{name}\t{final}\t{len(text)}\t{first_line(text)}")
     return 0
@@ -2461,7 +2501,7 @@ def _try_oa_fallback(
     oa_cands = _oa_candidates_from_openalex(effective_doi, original_url) if effective_doi else []
     seen = {original_url}
     if skip_jats_pmcid:
-        seen.add(EUROPE_PMC_XML.format(skip_jats_pmcid.upper()))
+        seen.update(_pmc_xml_urls(skip_jats_pmcid.upper()).values())
     ordered: list[tuple[str, str, str, str]] = []
     # 投稿版は数値が出版版と違うことがあるので最後。着地ページは要旨だけのことがあるので、本文のファイルの後ろに置く
     for item in sorted((*epmc_cands, *oa_cands), key=lambda c: (
@@ -2686,20 +2726,24 @@ def fetch_source(
 
     pmc, pmid = pmc_id(url), pubmed_id(url)
     if pmc or pmid:
-        # PMC の記事ページは urllib には captcha を返す（2026-10-19）。同じ本文を Europe PMC が
+        # PMC の記事ページは urllib には captcha を返す（2026-10-19）。同じ本文を Europe PMC と NCBI が
         # 公開の API で全文 XML として配っているので、そちらを正規の別ルートとして取る。PubMed の画面も同じ
-        xml_url = EUROPE_PMC_XML.format(pmc) if pmc else PUBMED_XML + pmid
-        try:
-            text = (jats_to_md if pmc else pubmed_to_md)(download(xml_url)[0], url, xml_url)
-        except Exception as e:  # 全文が無い（OA でない）と 404/500 などが返る。XML が壊れていても同じく取れない
+        text, problems = "", []
+        for owner, xml_url in (_pmc_xml_urls(pmc) if pmc else {"NCBI": PUBMED_XML + pmid}).items():
+            try:
+                text = (jats_to_md if pmc else pubmed_to_md)(download(xml_url)[0], url, xml_url)
+                break
+            except Exception as e:  # 全文が無いのか、窓口が止まっているのかは、返事の文で見分けてもらう
+                problems.append(f"{owner} は {type(e).__name__}: {clean(str(e))}")
+        if not text:
             if pmc and allow_fallback:
                 oa_res = _try_oa_fallback(sources, name, url, destination, pmcid=pmc,
                                           skip_jats_pmcid=pmc, meta=meta)
                 if oa_res == 0:
                     return 0
-            reason = f"（{type(e).__name__}: {clean(str(e))}）"
-            print(f"FAIL\t{name}\t" + (f"Europe PMC に全文 XML が無い{reason}。PMC は captcha なので、ブラウザで開いてもらう候補"
-                                      if pmc else f"NCBI から PubMed の記録を取れない{reason}"))
+            reason = f"（{'。'.join(problems)}）"
+            print(f"FAIL\t{name}\t" + (f"PMC の全文 XML を取れない{reason}。記事のページは captcha なので、ブラウザで開いてもらう候補"
+                                      if pmc else f"PubMed の記録を取れない{reason}"))
             return 1
         if meta is not None:
             meta["resolved_url"] = xml_url
@@ -2717,7 +2761,8 @@ def fetch_source(
     except Exception as e:  # HTTP エラーも接続失敗も、呼び手にとっては同じ「取れない」
         # 404 はページが無いため /document も無い。壁や確認画面の 403 などのときだけ PDF を取り直す
         not_found = isinstance(e, urllib.error.HTTPError) and e.code == 404
-        if allow_fallback and not not_found and _try_hal_document(sources, name, url, destination, meta=meta) == 0:
+        if allow_fallback and not not_found and _try_document_pdf(
+                sources, name, url, destination, _hal_document_url(url), "hal-document", meta=meta) == 0:
             return 0
         if allow_fallback and doi:
             oa_res = _try_oa_fallback(sources, name, url, destination, doi=doi, meta=meta)
@@ -2759,15 +2804,23 @@ def fetch_source(
         text = decode_text(body, ctype)
         kept.write_text(text, encoding="utf-8", newline=SOURCE_NEWLINE)
     elif "html" in ctype or body.lstrip()[:1] == b"<":
+        overview_pdf = jstage_overview_pdf(finals[-1])
+        if overview_pdf:
+            # 概要ページは案内文だけで字数の下限を超え、本文が無いのに OK になっていた
+            if allow_fallback and _try_document_pdf(sources, name, url, destination, overview_pdf, "jstage-pdf", meta=meta) == 0:
+                return 0
+            print(f"FAIL\t{name}\tJ-STAGE の概要ページで本文ではない。本文 PDF の候補: {overview_pdf}")
+            return 1
         kept = sources / f"{name}.md"
         text = html_to_md(finals[-1], kept, body, ctype)
         saved = kept
         html_images = _inspect_response_images(body, ctype, finals[-1])
         # HAL は、ブラウザの名乗りには閲覧用の HTML を、それ以外の名乗りには PDF 本体を返す。
-        # 前は ax の取り直しで PDF を受け取っていた。いまは名乗りを変えて自分で頼み直す。
-        # ax を使っていたころと同じく、HTML のページには2回頼むことになる
+        # 頼み直すのは HAL と、本文として読めなかったページだけ。全部のページに2回ずつ頼むと時間が倍になり、
+        # 過去の取得 52 件（2026-12-30 に集計）では、2回目が結果を変えたことが無かった
         pdf = sources / f"{name}.pdf"
-        if pdf_save(url, pdf) and pdf.read_bytes()[:5] == b"%PDF-":
+        readable = content_problem(text, is_pdf=False, html_images=html_images)[0] is None
+        if (_is_hal(url) or _is_hal(finals[-1]) or not readable) and pdf_save(url, pdf) and pdf.read_bytes()[:5] == b"%PDF-":
             pdf_text = pdf_to_text(pdf)
             if len(pdf_text.strip()) < 200:
                 pdf_text, _ = ocr_if_longer(pdf, pdf_text)  # 使えなければ HTML の本文が残る
@@ -2818,7 +2871,8 @@ def fetch_source(
             trial.unlink(missing_ok=True)
 
     prob_kind, _ = content_problem(text, is_pdf=saved.suffix == ".pdf", html_images=html_images)
-    if prob_kind is not None and allow_fallback and _try_hal_document(sources, name, url, destination, meta=meta) == 0:
+    if prob_kind is not None and allow_fallback and _try_document_pdf(
+            sources, name, url, destination, _hal_document_url(url), "hal-document", meta=meta) == 0:
         _discard(saved, kept)
         return 0
     if prob_kind is not None and allow_fallback and doi:
@@ -2950,7 +3004,7 @@ def main() -> int:
     buf = io.StringIO()
     meta: dict = {}
     try:
-        with tempfile.TemporaryDirectory(prefix=".imozuru-fetch-", dir=sources) as tmp, \
+        with tempfile.TemporaryDirectory(prefix=_scratch_prefix(os.getpid()), dir=sources) as tmp, \
                 contextlib.redirect_stdout(buf):
             code = fetch_source(Path(tmp), name, url, sources,
                                 allow_fallback=allow_fallback, allow_wayback=wayback, meta=meta)
@@ -2970,6 +3024,178 @@ def main() -> int:
                  fail_kind=meta.get("fail_kind"), handoff=meta.get("handoff"), image_urls=meta.get("image_urls"),
                  wayback_timestamp=meta.get("wayback_timestamp"))
     return code
+
+
+def _scratch_prefix(pid: int) -> str:
+    """取得中の一時置き場の名前の頭。止められた処理の置き場を、止めた側が見分けて片付けるため、処理の番号を入れる。"""
+    return f".imozuru-fetch-{pid}-"
+
+
+BATCH_JOBS = 6
+BATCH_SAME_SITE = 2
+BATCH_SAME_SITE_GAP_SECONDS = 0.5
+BATCH_LIMIT_SECONDS = 100.0  # 文字認識が要る PDF など、これより長い1件は、1件だけの指定で取り直す
+_SINGLE = [sys.executable, "-I", "-B", str(Path(__file__).resolve())]
+
+
+class BatchItem(NamedTuple):
+    name: str
+    url: str
+    options: tuple[str, ...]
+
+
+def read_batch(text: str) -> list[BatchItem]:
+    """一覧を読む。誤りは、通信の前に、行番号を付けて全部まとめて ValueError で返す。"""
+    items: list[BatchItem] = []
+    problems: list[str] = []
+    names: dict[str, int] = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        cells = [cell.strip() for cell in line.split("\t")]
+        try:
+            if not 2 <= len(cells) <= 4 or not cells[0] or not cells[1]:
+                raise ValueError("「名前<タブ>URL」の形にする")
+            name = unicodedata.normalize("NFC", cells[0])
+            if not valid_source_name(name):
+                raise ValueError(f"原文の名前は{MAX_NAME_BYTES}バイト以内の単一のファイル名にする")
+            if name.casefold() in names:
+                raise ValueError(f"名前が{names[name.casefold()]}行目と同じ")
+            names[name.casefold()] = number
+            options: list[str] = []
+            for flag, value, check in zip(("--origin", "--published"), cells[2:], (check_origin, check_published)):
+                if value:
+                    options += [flag, check(value)]
+            items.append(BatchItem(name, cells[1], tuple(options)))
+        except ValueError as e:
+            problems.append(f"{number}行目: {clean(str(e))}")
+    if problems:
+        raise ValueError("。".join(problems))
+    if not items:
+        raise ValueError("一覧に取得する資料が無い")
+    return items
+
+
+def _page_key(url: str) -> str:
+    """ページの中の位置だけが違う URL を、同じ文字列にする。
+
+    出典を数える _core.normalize_url_key は使わない。arXiv の版（v1、v2）や形式（abs、pdf、html）の違いも外すので、
+    抄録を取ったあとの本文や、別の版まで取得済みになる。
+    """
+    page, _, place = url.strip().partition("#")
+    return url.strip() if place.startswith(("/", "!")) else page
+
+
+def _saved_before(sources: Path) -> dict[str, Path]:
+    """この調査で取得済みの URL と、そのときの中身のまま残っている原文。"""
+    found: dict[str, Path] = {}
+    if sources.name == "sources":
+        with contextlib.suppress(OSError, ValueError):  # 記録が読めなければ、全部を取り直す
+            for row in corpus.load_fetch_log(sources.parent)[0]:
+                key = _page_key(str(row.get("url") or ""))
+                name = str(row.get("file") or "")
+                if key and row.get("status") == "OK" and name and Path(name).name == name and row.get("sha256"):
+                    if file_sha256(sources / name) == row["sha256"]:
+                        found[key] = sources / name
+    return found
+
+
+def fetch_batch(sources: Path, items: list[BatchItem], *, jobs: int = BATCH_JOBS, limit_seconds: float = BATCH_LIMIT_SECONDS,
+                refresh: bool = False, allow_fallback: bool = True) -> int:
+    """一覧の資料を同時に取り、終わったものから1行ずつ出す。戻り値は取れなかった件数。
+
+    1件ずつ別の処理で動かす。取得は処理の中の状態を使うので、同じ処理の中で並べると混ざるため。
+    保存と記録は、もとから処理をまたぐロックで守られている。
+    """
+    sources.mkdir(parents=True, exist_ok=True)
+    before = {} if refresh else _saved_before(sources)
+    first_name: dict[str, str] = {}
+    waiting: list[tuple[BatchItem, str]] = []
+    for item in items:
+        key = _page_key(item.url)
+        if key in before:
+            text = before[key].read_text(encoding="utf-8", errors="replace")
+            print(f"OK\t{item.name}\t{before[key]}\t{len(text)}\t{first_line(text)}\t取得済み", flush=True)
+        elif key in first_name:
+            print(f"注意: {item.name} は {first_name[key]} と同じ URL なので、1回だけ取る", file=sys.stderr)
+        else:
+            first_name[key] = item.name
+            waiting.append((item, urllib.parse.urlsplit(item.url).netloc.lower() if "://" in item.url else ""))
+    failed = 0
+    printing, running = threading.Lock(), threading.BoundedSemaphore(max(1, jobs))
+    sites = {site: (threading.BoundedSemaphore(BATCH_SAME_SITE), threading.Lock(), [0.0]) for _, site in waiting}
+
+    def one(item: BatchItem, site: str) -> None:
+        nonlocal failed
+        slot, turn, started = sites[site]
+        with slot, running:
+            with turn:
+                time.sleep(max(0.0, started[0] + BATCH_SAME_SITE_GAP_SECONDS - time.monotonic()))
+                started[0] = time.monotonic()
+            try:
+                printed, warned = _fetch_alone(sources, item, limit_seconds, allow_fallback)
+            except Exception as e:  # スレッドの中の例外は呼び出し元に届かない。ここで受けないと、失敗が0件になる
+                printed, warned = f"FAIL\t{item.name}\t{type(e).__name__}: {clean(str(e))}", ""
+        with printing:
+            failed += not printed.startswith("OK\t")
+            print(printed, flush=True)
+            if warned:
+                print(f"{item.name}: {warned}", file=sys.stderr, flush=True)
+
+    threads = [threading.Thread(target=one, args=pair) for pair in waiting]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    return failed
+
+
+def _fetch_alone(sources: Path, item: BatchItem, limit_seconds: float, allow_fallback: bool) -> tuple[str, str]:
+    """1件を別の処理で取り、その処理が出した OK か FAIL の行と、警告を返す。"""
+    command = [*_SINGLE, str(sources), item.name, item.url, *item.options, *([] if allow_fallback else ["--no-fallback"])]
+    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8", errors="replace",
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}, **group) as proc:
+        try:
+            out, err = proc.communicate(timeout=limit_seconds)
+        except subprocess.TimeoutExpired:
+            _kill_tree(proc)
+            for left in sources.glob(_scratch_prefix(proc.pid) + "*"):
+                shutil.rmtree(left, ignore_errors=True)
+            printed = f"FAIL\t{item.name}\t{limit_seconds:g} 秒で打ち切った。この1件だけを指定すると、時間の上限なしで取り直せる"
+            with recorded_save():
+                record_fetch(sources, item.name, item.url, printed, fail_kind="time_limit")
+            return printed, ""
+    lines = [line for line in out.splitlines() if line.startswith(("OK\t", "FAIL\t"))]
+    warned = clean(err)[-400:]
+    if not lines:
+        return f"FAIL\t{item.name}\t取得の処理が結果を出さずに終わった（終了コード {proc.returncode}）", warned
+    return lines[-1], warned
+
+
+def batch_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="fetch.py batch", description="一覧の資料を同時に取る")
+    parser.add_argument("sources", type=Path)
+    parser.add_argument("list", nargs="?", default="-", help="1行に「名前<タブ>URL」。省くか - なら標準入力")
+    parser.add_argument("--jobs", type=int, default=BATCH_JOBS)
+    parser.add_argument("--limit-seconds", type=float, default=BATCH_LIMIT_SECONDS)
+    parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--no-fallback", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        if args.jobs < 1 or args.limit_seconds <= 0:
+            raise ValueError("--jobs と --limit-seconds は正の数にする")
+        text = sys.stdin.buffer.read() if args.list == "-" else Path(args.list).expanduser().read_bytes()
+        items = read_batch(text.decode("utf-8-sig"))
+    except (OSError, ValueError) as e:
+        print(f"一覧が不正: {clean(str(e))}", file=sys.stderr)
+        return 2
+    started = time.monotonic()
+    failed = fetch_batch(args.sources.expanduser(), items, jobs=args.jobs, limit_seconds=args.limit_seconds,
+                         refresh=args.refresh, allow_fallback=not args.no_fallback)
+    print(f"# {len(items)} 件のうち {failed} 件を取れなかった。{time.monotonic() - started:.1f} 秒", file=sys.stderr)
+    return 1 if failed else 0
 
 
 def file_sha256(path: Path) -> str | None:
@@ -3051,5 +3277,5 @@ def record_fetch(
 
 if __name__ == "__main__":
     # 本文の先頭の一行を出すので、端末の文字コードに無い字（cp932 の à など）で落ちないようにする
-    sys.stdout.reconfigure(errors="replace")
-    sys.exit(main())
+    _core.ensure_utf8_stdio()
+    sys.exit(batch_main(sys.argv[2:]) if sys.argv[1:2] == ["batch"] else main())

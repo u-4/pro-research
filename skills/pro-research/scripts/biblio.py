@@ -1327,7 +1327,8 @@ def build_paywall_queue(
         "generated_at": generated_at,
         "inbox_dir": INBOX_DIR_NAME,
         "ingest_command": shlex.join([
-            "python3", "-I", "-B", Path(__file__).resolve().with_name("ingest.py").as_posix(),
+            "python" if os.name == "nt" else "python3",  # Windowsのpython3は配布ストアを開くだけのことがある
+            "-I", "-B", Path(__file__).resolve().with_name("ingest.py").as_posix(),
             (real_topic / "sources").as_posix(), "--inbox", inbox_dir.as_posix(), "--move-processed",
         ]),
         "items": queue_items,
@@ -1436,5 +1437,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(errors="replace")
+    _core.ensure_utf8_stdio()
     sys.exit(main())

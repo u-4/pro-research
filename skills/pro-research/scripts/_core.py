@@ -30,6 +30,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 import time
 import unicodedata
@@ -69,6 +70,19 @@ _IPV6_EMBED_NETS = (
     ipaddress.ip_network("64:ff9b::/96"),
     ipaddress.ip_network("64:ff9b:1::/48"),
 )
+
+
+def ensure_utf8_stdio() -> None:
+    """端末やパイプの文字コードによらず UTF-8 で出し、出せない字は置き換える。
+
+    Windows の cp932 の端末や、文字コードの設定が無い自動実行では、記号や異体字の1字で止まる。
+    出力先を差し替えた試験のように、切り替えられない相手はそのまま使う。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            with contextlib.suppress(ValueError, OSError):
+                reconfigure(encoding="utf-8", errors="replace")
 
 
 def addresses_inside(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> list:

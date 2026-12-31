@@ -52,12 +52,6 @@ import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
 
-# Windows の cp932 端末でも UTF-8 で出力
-def utf8_console():
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-
 ESEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
 USER_AGENT = "pro-research-pubmed-search/1.0 (research use)"
@@ -614,5 +608,5 @@ def main():
 
 
 if __name__ == "__main__":
-    utf8_console()
+    _core.ensure_utf8_stdio()
     main()

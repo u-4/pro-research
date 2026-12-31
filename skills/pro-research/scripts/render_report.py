@@ -16,110 +16,20 @@ import sys
 import tempfile
 import time
 import unicodedata
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _core
+import figures
+import headless
+import report_html
+from report_html import safe_url
 import report_lint
+import report_shape
 import research_bridge
+import research_log
+import visual_abstract
 from routing_plan import candidate_model_paths, detect_runtime, is_claude_runtime, portable_config_dirs
-
-CSS = """
-:root { color-scheme: light only; }
-* { box-sizing: border-box; }
-html, body, main, header, footer, section, article, h1, h2, h3, h4, h5, h6, p, ul, ol, li, table, thead, tbody, tr, th, td, blockquote, pre, code, button, caption, textarea {
-  background-color: #ffffff; color: #111827;
-}
-body { margin: 0; border-top: 6px solid #144681; font: 16px/1.8 system-ui, sans-serif; overflow-wrap: anywhere; }
-main { max-width: 72rem; margin: auto; padding: 2rem clamp(16px,4vw,60px) 5rem; }
-p, main > ul, main > ol, blockquote, .prompt { max-width: 52rem; }
-h1, h2, h3, h4, h5, h6 { line-height: 1.45; scroll-margin-top: 1rem; break-after: avoid; }
-h1 { font-size: clamp(24px, 4vw, 32px); margin: 0 0 1em; letter-spacing: .02em; }
-h2 { margin: 1.65em 0 .65em; padding: .25em .6em; border-left: 5px solid #076c6a; font-size: 22px; }
-h3 { font-size: 18px; margin: 1.4em 0 .45em; }
-h4, h5, h6 { font-size: 16px; }
-ul, ol { padding-left: 1.55em; }
-li { margin: .42em 0; }
-li::marker { color: #075b63; font-weight: bold; }
-a { color: #004aa0; background-color: #ffffff; text-underline-offset: .2em; }
-a:focus-visible, button:focus-visible, .table-wrap:focus-visible { outline: 3px solid #b95100; outline-offset: 3px; }
-blockquote { margin: 1em 0; padding-left: 1em; border-left: 4px solid #af5607; }
-.table-wrap { overflow-x: auto; margin: 1.1em 0; }
-table { width: 100%; border-collapse: collapse; line-height: 1.6; }
-table, th, td, code, pre, button, caption, textarea, small { font-size: 14px; }
-td, th { min-width: 8.5em; border: 1px solid #a5b5c6; text-align: left; padding: .7em; vertical-align: top; }
-th { border-bottom: 2px solid #144681; }
-td:first-child { font-weight: 600; }
-code, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-pre, textarea { width: 100%; border: 1px solid #b3c5cd; border-radius: 6px; padding: 1em; }
-.prompt pre, .prompt code { font-family: inherit; font-size: 16px; }
-button { padding: .6em 1em; font-weight: bold; font-family: inherit; border: 2px solid #004aa0; border-radius: 6px; cursor: pointer; }
-button:hover { text-decoration: underline; }
-output { display: inline-block; margin-left: .7em; font-size: 14px; }
-@page { size: A4 portrait; margin: 14mm; }
-@page upright { size: A4 portrait; margin: 14mm; }
-@page wide { size: A4 landscape; margin: 12mm; }
-@media print {
-  body { border: 0; font-size: 15px; line-height: 1.6; }
-  /* A named portrait page: WeasyPrint stays on the landscape page when what follows a wide table has no name. */
-  main { margin: 0; padding: 0; max-width: none; page: upright; }
-  h1 { font-size: 24px; }
-  h2 { margin: .95em 0 .45em; font-size: 19px; }
-  h3 { font-size: 17px; }
-  button, output, textarea { display: none !important; }
-  .table-wrap { overflow: visible; margin: 0; }
-  .wide-table-section { page: wide; }
-  /* The heading and the sentence above a wide table go with it. The last rule is the same for WeasyPrint only. */
-  :is(h2, h3, h4):has(+ .wide-table-section), :is(h2, h3, h4):has(+ p + .wide-table-section),
-  :is(h2, h3, h4) + p:has(+ .wide-table-section) { page: wide; }
-  :is(h2, h3, h4):has(+ p:has(+ .wide-table-section)) { page: wide; }
-  h2:has(+ h3 + p), p:has(+ .prompt) { break-after: avoid; }
-  h3 + p, li { break-inside: avoid; }
-  .quantity { display: inline-block; max-width: 100%; }
-  h3:has(+ p + .prompt) { margin-top: .85em; }
-  p:has(+ .prompt) { margin: .4em 0; }
-  .prompt pre { margin: .5em 0; padding: .65em; line-height: 1.5; }
-  h2:has(+ ul) + ul { margin-top: .5em; }
-  table { table-layout: fixed; }
-  thead { display: table-header-group; }
-  tr { break-inside: avoid; }
-  th, td { min-width: 0; padding: .55em; }
-  pre, .prompt pre, .prompt code { white-space: pre-wrap; overflow: visible; max-height: none; font-size: 14px; }
-  .prompt { break-inside: avoid; }
-  p { orphans: 2; widows: 2; }
-}
-"""
-SCRIPT = """
-document.querySelectorAll('.prompt button').forEach(button => {
-  button.addEventListener('click', async () => {
-    const box = button.parentElement;
-    const value = box.querySelector('code').textContent;
-    const status = box.querySelector('output');
-    box.querySelector('textarea')?.remove();
-    try {
-      await navigator.clipboard.writeText(value);
-    } catch {
-      const field = document.createElement('textarea');
-      field.value = value;
-      field.readOnly = true;
-      field.rows = 8;
-      field.setAttribute('aria-label','質問全文');
-      box.append(field);
-      field.focus();
-      field.select();
-      let copied = false;
-      try { copied = document.execCommand('copy'); } catch {}
-      if (!copied) {
-        status.textContent = '選択した全文を手動でコピーしてください';
-        return;
-      }
-      field.remove();
-      button.focus();
-    }
-    status.textContent = 'コピーしました';
-  });
-});
-"""
 
 ALERTS = {"NOTE": "補足", "TIP": "ヒント", "IMPORTANT": "重要", "WARNING": "警告", "CAUTION": "注意"}
 HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -131,7 +41,7 @@ FORMAT = "a|b|code|col|colgroup|del|em|font|i|ins|kbd|m(?:ark)|s|small|span|stri
 LAYOUT = "blockquote|br|caption|center|details|div|h[1-6r]|img|li|ol|p|pre|script|style|summary|table|td|th|tr|ul"
 TAG = rf"<(?P<close>/?)(?P<tag>(?P<format>{FORMAT})|{LAYOUT}){ATTRIBUTES}\s*/?>"
 INLINE = re.compile(rf"`([^`\n]+)`|{LINK}" r"|\*\*(.+?)\*\*(?!\*)|__(.+?)__|~~(.+?)~~|\*((?:[^*\n]|\*\*[^*\n]+\*\*)+)\*(?!\*)"
-                    r"|<(https?://[^\s<>]+)>|\\([!-/:-@\[-`{-~])|&#?\w+;|<!-- -->|" + TAG, re.I)
+                    r"|<(https?://[^\s<>]+)>|\\([!-/:-@\[-`{-~])|&#?\w+;|<!--(?: |\s*role\s*:[^>]*)-->|" + TAG, re.I)
 # URLに使える字。空白、括弧、縦棒、日本語で終わる。re.Iのままだと、範囲に入るケルビン記号のためにkまで外れる。
 URL = r"""(?-i:[^\s\x7f-\U0010ffff<>()\[\]{}|\\^`"*])"""
 # リンク先に見えるもの。「中央値12[8–15](n=48)」の(n=48)は違うので、角括弧を文字として残す。
@@ -268,17 +178,6 @@ def protect(text, docs):
     return TOKEN.sub(swap, text)
 
 
-def safe_url(url):
-    if re.search(r"[\s\\\x00-\x1f]", url):
-        return False
-    try:
-        parts = urlsplit(url)
-        return (url.startswith("#") and len(url) > 1 or
-                parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None)
-    except ValueError:
-        return False
-
-
 def long_comment(line, below):
     """Where a comment opens and how many rows below it ends, or None. Code, an escaped "<!--" and an unclosed comment stay text."""
     for m in TOKEN.finditer(line):
@@ -297,7 +196,7 @@ def long_comment(line, below):
 
 def prepare_markdown(text, docs=False):
     """Keep code literal. Convert alerts, drop raw tags and prevent remote image imports."""
-    rows = [*text.splitlines(), ""]
+    rows = [*(figures.as_tables(text) if docs else text).splitlines(), ""]
     lines, fence, nested, listed, hidden = [], None, None, False, 0
     for number, (line, below) in enumerate(pairwise(rows), 1):
         if hidden:  # 前の行で始まったコメントの続き
@@ -330,7 +229,10 @@ def prepare_markdown(text, docs=False):
                 if report_lint.table_head(line, below) and lines and lines[-1].strip() and "|" not in lines[-1]:
                     lines.append("")  # 文のすぐ下の表は、Pandocが前の文とつなげて1つの段落にする
                 if line.count("`") % 2 == 0:
+                    stated = None if docs else report_shape.STATED.search(line)
                     line = protect(line, docs)
+                    if stated:  # 役割は見出しと一緒に変換へ渡す。文字の後ろに置くと、見出しのidが変わる。
+                        line = re.sub(r"^ {0,3}##(?!#)\s+", lambda m: m[0] + stated[0], line)
             if docs:
                 line = re.sub(r"^ {0,3}> ?", "", line)
                 line = re.sub(r"!\[([^\]]*)\](?:\([^)]+\)|\[[^\]]*\])?", r"\1", line)
@@ -354,9 +256,11 @@ class Report(HTMLParser):
         self.stack = [("", {}, [], [])]
         self.ids, self.links, self.keys = set(), [], []
         self.title = self.label = ""
+        self.title_block = None
         self.aliases = {}
-        self.prompts, self.structure = [], []
-        self.columns = 0
+        self.blocks, self.sections, self.roles = [], [], []
+        self.prompts, self.structure, self.figures = [], [], []
+        self.header, self.cell, self.stated = [], 0, ""
         md = prepare_markdown(source)
         pandoc = shutil.which("pandoc")
         if pandoc:
@@ -381,14 +285,29 @@ class Report(HTMLParser):
             return link
 
         self.links = [resolve(url) for url in self.links]
-        self.body = re.sub(r'<a href="(#[^"]+)"', lambda m: '<a href="' + escape(resolve(unescape(m[1]))) + '"',
-                           "".join(self.stack[0][2]))
+        self.blocks = [(tag, re.sub(r'<a href="(#[^"]+)"', lambda m: '<a href="' + escape(resolve(unescape(m[1]))) + '"', markup))
+                       for tag, markup in self.blocks]
         self.text = "".join(self.stack[0][3])
         self.missing = [url for url in self.links if url.startswith("#") and unquote(url[1:]) not in self.ids]
 
-    def add(self, markup, text):
+    @property
+    def wide(self):
+        return any("wide-table-section" in markup for _, markup in self.blocks)
+
+    def figure(self, number, *, plain=False):
+        """A figure as drawn, or as a table for a print engine that cannot place it."""
+        panel = self.figures[number]
+        if not plain:
+            return panel.draw()
+        header, rows = panel.table()
+        note = f"<p>{escape(panel.note)}</p>" if panel.note else ""
+        return f"<p><strong>{escape(panel.title)}</strong></p>{report_html.table(header, [[escape(cell) for cell in row] for row in rows])}{note}"
+
+    def add(self, markup, text, tag=""):
         self.stack[-1][2].append(markup)
         self.stack[-1][3].append(text)
+        if len(self.stack) == 1 and markup.strip():
+            self.blocks.append((tag, markup))
 
     def handle_data(self, data):
         markup = escape(data, quote=False)
@@ -397,22 +316,27 @@ class Report(HTMLParser):
                             r"(?:/(?:kg|\d*秒|分|時|h|mL))*", r'<span class="quantity">\g<0></span>', markup)
         self.add(markup, data)
 
+    def handle_comment(self, data):
+        self.stated += f"<!--{data}-->"
+
     def handle_starttag(self, tag, attrs):
         if tag in {"ul", "ol", "table", "blockquote", "hr", "li"}:
             self.label = ""
+        if tag == "h2":
+            self.stated = ""
         if tag in TAGS:
             self.stack.append((tag, dict(attrs), [], []))
             if tag == "table":
-                self.columns = 0
-            elif tag == "th":
-                self.columns += 1
+                self.header = []
+            elif tag == "tr":
+                self.cell = 0
         elif tag in ("hr", "br"):
             self.add(f"<{tag}>", "\n")
         elif tag == "img":
             self.handle_data(dict(attrs).get("alt") or "")
 
     def heading(self, tag, attrs, inner, text):
-        title = unicodedata.normalize("NFKC", text).strip()
+        title = " ".join(unicodedata.normalize("NFKC", text).split())
         self.label = title if report_lint.PROMPT.search(title) else ""
         if tag == "h1" and not self.title:
             self.title = text
@@ -425,16 +349,40 @@ class Report(HTMLParser):
             i += 1
             unique = f"{ident}-{i}"
         self.ids.add(unique)
+        if tag == "h2" and len(self.stack) == 1:
+            self.sections.append((unique, text))
+            self.roles.append(report_shape.roles_of(text + self.stated))
         aliases = []
         for name in (attrs.get("id"), bare, slug, title, bare.replace(" ", "-"), re.sub(r"[^\w\s-]", "", bare).lower().replace(" ", "-")):
             if name and name not in self.ids:
                 self.ids.add(name)
                 self.aliases[name] = unique
                 aliases.append(f'<span id="{escape(name)}"></span>')
-        return f'<{tag} id="{escape(unique)}">{"".join(aliases)}{inner}</{tag}>'
+        markup = f'<{tag} id="{escape(unique)}">{"".join(aliases)}{inner}</{tag}>'
+        if tag == "h1" and len(self.stack) == 1 and self.title_block is None:
+            self.title_block = len(self.blocks)
+        return markup
+
+    def table_cell(self, tag, inner, text):
+        """A body cell carries its column name, so a narrow screen can show a row as a card. The first cell names the row."""
+        number, self.cell = self.cell, self.cell + 1
+        if tag == "th":
+            self.header.append(text)
+            return f'<th scope="col">{inner}</th>'
+        if not number and text and len(self.header) > 1:
+            return f'<th scope="row">{inner}</th>'
+        name = self.header[number] if number < len(self.header) else ""
+        return f'<td data-col="{escape(name)}"><div>{inner}</div></td>'
 
     def code_block(self, attrs, text):
         info = attrs.get("class", "")
+        if figures.is_figure(info):
+            if len(self.stack) > 1:
+                raise ValueError("図（figureのコード欄）は字下げせず、段落と段落の間に置いてください")
+            panel = figures.parse(text)
+            self.figures.append(panel)
+            self.keys.extend(panel.texts)
+            return f"<!--figure:{len(self.figures) - 1}-->"
         if not (self.label or report_lint.prompt_info(info)):
             return "<pre><code>" + escape(text, quote=False) + "</code></pre>"
         label, text = research_bridge.prepare_prompt(self.label or info, text)
@@ -465,10 +413,13 @@ class Report(HTMLParser):
         markup = f"<{tag}>{inner}</{tag}>"
         if tag in HEADINGS:
             markup = self.heading(tag, attrs, inner, value)
+        elif tag in ("th", "td"):
+            markup = self.table_cell(tag, inner, value)
         elif tag == "p":
             self.label = value if report_lint.PROMPT.search(value) else ""
         elif tag == "pre":
-            if value and not (self.label or report_lint.prompt_info(attrs.get("class", ""))):
+            info = attrs.get("class", "")
+            if value and not (self.label or report_lint.prompt_info(info) or figures.is_figure(info)):
                 self.keys.append(value)
             markup = self.code_block(attrs, text)
         elif tag == "a":
@@ -481,21 +432,11 @@ class Report(HTMLParser):
         elif tag == "ol" and (attrs.get("start") or "").isdigit():
             markup = f'<ol start="{int(attrs["start"])}">{inner}</ol>'
         elif tag == "table":
-            wide = " wide-table-section" if self.columns >= 5 else ""
-            markup = f'<div class="table-wrap{wide}">{markup}</div>'
+            wide = " wide-table-section" if len(self.header) >= 5 else ""
+            markup = f'<div class="table-wrap{wide}" tabindex="0" role="region" aria-label="表（スクロール可能）">{markup}</div>'
         if tag in ("blockquote", "ul", "ol", "table"):
             self.label = ""
-        self.add(markup, text)
-
-    def html(self, title):
-        return f"""<!doctype html>
-<html lang="ja"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light only">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>{escape(title)}</title><style>{CSS}</style></head>
-<body><main>{self.body}</main><script>{SCRIPT}</script></body></html>
-"""
+        self.add(markup, text, tag)
 
 
 def compact(text):
@@ -505,7 +446,7 @@ def compact(text):
 def compare_output(report, pdf, *, require_landscape=True):
     if not pdf.is_file() or not pdf.stat().st_size or not pdf.read_bytes().startswith(b"%PDF-"):
         raise ValueError("PDFが生成されませんでした")
-    if require_landscape and "wide-table-section" in report.body:
+    if require_landscape and report.wide:
         if not (info := shutil.which("pdfinfo")):
             raise ValueError("広い表の向きを確認するにはpdfinfoが必要です")
         result = subprocess.run([info, "-f", "1", "-l", "99999", str(pdf)], timeout=30,
@@ -522,8 +463,35 @@ def compare_output(report, pdf, *, require_landscape=True):
                             encoding="utf-8", check=True, timeout=45)
     text = compact(result.stdout)
     missing = [key for key in report.keys + report.prompts if compact(key) not in text]
+    if missing:
+        # Container-query figures on the same page can appear between the two halves of a page-split block in -raw stream order.
+        ordered = compact(subprocess.run([extractor, str(pdf), "-"], capture_output=True,
+                                         encoding="utf-8", check=True, timeout=45).stdout)
+        missing = [key for key in missing if compact(key) not in ordered]
+    # 図の数は短く、別の数の一部にも現れる。12を探すときは、112や1,200の中の12を数えない。さらに本文や表の同じ数で代用させないよう図の範囲内で順に確かめる。
+    norm_raw = re.sub(r"[\u200b-\u200d\u2060\ufeff]", "", unicodedata.normalize("NFKC", result.stdout))
+
+    def _fig_token_pattern(tok):
+        s = compact(tok)
+        if not s:
+            return ""
+        body = r"\s*".join(map(re.escape, s))
+        head = r"(?<!\d)(?<!\d[.,])" if s[0].isdigit() else ""
+        tail = r"(?![.,]?\d)" if s[-1].isdigit() else ""
+        return head + body + tail
+
+    expected_figs = {}
+    for panel in report.figures:
+        missing += [number for number in panel.numbers
+                    if not re.search(r"(?<!\d)(?<!\d[.,])" + r"\s*".join(map(re.escape, number)) + r"(?![.,]?\d)", norm_raw)]
+        if pat := panel.pdf_pattern(_fig_token_pattern):
+            expected_figs[pat] = expected_figs.get(pat, 0) + 1
+    for pat, needed_count in expected_figs.items():
+        found_count = len(re.findall(pat, norm_raw))
+        if found_count < needed_count:
+            missing.extend(["figure-span"] * (needed_count - found_count))
     if not text or missing:
-        raise ValueError(f"PDFの本文・見出し・表・質問に欠落があります（{len(missing)}か所）")
+        raise ValueError(f"PDFの本文・見出し・表・図・質問に欠落があります（{len(missing)}か所）")
     pos = 0
     for _, value in report.structure:
         if not value:
@@ -535,66 +503,54 @@ def compare_output(report, pdf, *, require_landscape=True):
     return "pdftotext"
 
 
-def browser():
-    candidates = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "msedge",
-                  "chrome", "microsoft-edge", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/opt/google/chrome/chrome"]
-    for key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-        if root := os.environ.get(key):
-            candidates.extend(str(Path(root) / path) for path in (
-                "Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"))
-    for name in candidates:
-        if path := shutil.which(name):
-            return path
-    for root in (Path("/ms-playwright"), Path.home() / ".cache/ms-playwright", Path("/opt/pw-browsers")):
-        for pattern in ("chromium*/chrome-linux*/chrome", "chromium*/chrome-linux*/headless_shell",
-                        "chromium*/chrome-headless-shell-linux*/chrome-headless-shell"):
-            for path in sorted(root.glob(pattern), reverse=True):
-                if path.is_file() and os.access(path, os.X_OK):
-                    return str(path)
-    return None
-
-
 def run_print_command(command, pdf):
+    """Print, and return what the engine wrote to stderr."""
     pdf.unlink(missing_ok=True)
     try:
-        subprocess.run(command, check=True, capture_output=True, timeout=90)
+        return subprocess.run(command, check=True, capture_output=True, timeout=90).stderr
     except subprocess.CalledProcessError as exc:
         error = exc.stderr or b""
         if command[1] == "--presentational-hints" and (exc.returncode == 2 or b"--presentational-hints" in error):
             pdf.unlink(missing_ok=True)
-            subprocess.run([command[0], *command[2:]], check=True, capture_output=True, timeout=90)
-            return
+            return subprocess.run([command[0], *command[2:]], check=True, capture_output=True, timeout=90).stderr
         # Chrome can time out during shutdown after printing. Require full verification below.
         if (command[1] == "--headless=new" and exc.returncode == 2 and b"bytes written to file" in error
                 and b"Teardown watchdog expired" in error and shutil.which("pdftotext")):
-            return
+            return error
         raise
 
 
-def print_pdf(report, html, tmp):
-    page, pdf = tmp / "print.html", tmp / "print.pdf"
-    # LibreOffice's HTML importer ignores the print rule that hides copy buttons.
-    page.write_text(re.sub(r'<button type="button">[^<]*</button>', "", html), encoding="utf-8")
-    chrome = browser()
+def print_pdf(report, page_of, tmp):
+    """Print with the first engine whose PDF holds the whole report. Only a browser can place the marks of a figure."""
+    pdf = tmp / "print.pdf"
+    chrome = headless.browser()
     weasy = shutil.which("weasyprint")
+    office = shutil.which("soffice") or shutil.which("/Applications/LibreOffice.app/Contents/MacOS/soffice")
     has_landscape_engine = bool(chrome or weasy)
     commands = []
+
+    def page(folder, *, plain):
+        file = tmp / folder / "print.html"
+        file.parent.mkdir(exist_ok=True)
+        # LibreOffice's HTML importer ignores the print rules that hide the copy buttons and the contents list.
+        file.write_text(re.sub(r'(?s)<button type="button">[^<]*</button>|<nav\b.*?</nav>', "", page_of(plain=plain)), encoding="utf-8")
+        return file
+
     if chrome:
-        base_flags = ["--headless=new", "--disable-gpu", "--no-pdf-header-footer", "--no-first-run",
-                      "--disable-background-networking", "--disable-extensions", "--disable-sync"]
-        commands.append([chrome, *base_flags, f"--user-data-dir={tmp / 'browser'}",
-                         f"--print-to-pdf={pdf}", page.as_uri()])
-        # Outer OS sandboxes (e.g. macOS Seatbelt / exebox) block nested Chromium sandbox creation.
-        commands.append([chrome, *base_flags, "--no-sandbox", "--disable-crash-reporter",
-                         f"--user-data-dir={tmp / 'browser-outer-sandbox'}", f"--print-to-pdf={pdf}", page.as_uri()])
+        drawn = page("drawn", plain=False)
+        commands.extend([*command, "--no-pdf-header-footer", f"--print-to-pdf={pdf}", drawn.as_uri()]
+                        for command in headless.launches(chrome, tmp))
+    if weasy or office:
+        written = page("plain", plain=True)
     if weasy:
-        commands.append([weasy, "--presentational-hints", str(page), str(pdf)])
-    office = shutil.which("soffice") or shutil.which("/Applications/LibreOffice.app/Contents/MacOS/soffice")
+        commands.append([weasy, "--presentational-hints", str(written), str(pdf)])
     if office:
         commands.append([office, "--headless", "-env:UserInstallation=" + (tmp / "office").as_uri(),
-                         "--convert-to", "pdf", "--outdir", str(tmp), str(page)])
+                         "--convert-to", "pdf", "--outdir", str(tmp), str(written)])
+    problem, primary_problem, said = ValueError("PDFの作成にはChrome、Edge、Chromium、WeasyPrint、LibreOfficeのいずれかが必要です"), None, b""
     for command in commands:
+        if "--no-sandbox" in command and not headless.may_drop_sandbox(said):
+            continue
         try:
             if command[0] == office and sys.platform == "darwin":
                 # Headless LibreOffice can preserve Japanese text but draw empty boxes in a fresh profile.
@@ -604,15 +560,18 @@ def print_pdf(report, html, tmp):
                     if source.is_file() and not (fonts / source.name).exists():
                         fonts.mkdir(parents=True, exist_ok=True)
                         (fonts / source.name).symlink_to(source)
-            run_print_command(command, pdf)
+            said = run_print_command(command, pdf)
             check = compare_output(report, pdf, require_landscape=has_landscape_engine)
-            if not has_landscape_engine and "wide-table-section" in report.body:
+            if not has_landscape_engine and report.wide:
                 check += "-portrait-fallback"
             return pdf.read_bytes(), check
-        except (OSError, subprocess.SubprocessError, ValueError):
-            if command == commands[-1]:
-                raise
-    raise ValueError("PDFの作成にはChrome、Edge、Chromium、WeasyPrint、LibreOfficeのいずれかが必要です")
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            if command[0] != office and isinstance(exc, ValueError):
+                primary_problem = exc
+            problem = primary_problem if command[0] == office and primary_problem is not None else exc
+            if getattr(exc, "cmd", None) == command:  # the engine itself failed, not pdfinfo or pdftotext
+                said = exc.stderr
+    raise problem
 
 
 FOLDER = "application/vnd.google-apps.folder"
@@ -858,11 +817,14 @@ class Docs:
         delivery.record("gdoc", receipt)
 
 
-def reference_date(text):
-    found = re.search(r"""(?:調査基準日|基準日|reference_date)[\s*：:'"]*(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})""", text)
-    if found:
-        return "-".join(part.zfill(2) for part in found.groups())
-    return None
+def names(target):
+    """The name asked for, then the same name with 2, 3 and so on. Nothing is ever replaced."""
+    for serial in range(1, 10000):
+        dest = target if serial == 1 else target.with_name(f"{target.stem}-{serial}{target.suffix}")
+        if dest.is_symlink():
+            raise ValueError("リンク先には保存しません")
+        yield dest
+    raise ValueError("利用可能な別名がありません")
 
 
 def publish(staged, dest):
@@ -878,6 +840,45 @@ def publish(staged, dest):
         except OSError:
             dest.unlink()
             raise
+
+
+def publish_file(target, data):
+    for dest in names(target):
+        if dest.exists():
+            if dest.is_file() and dest.read_bytes() == data:
+                return dest
+            continue
+        with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+            staged = Path(folder) / "output"
+            _core.atomic_write_bytes(staged, data)
+            try:
+                publish(staged, dest)
+            except FileExistsError:
+                continue
+        return dest
+
+
+def publish_folder(target, files):
+    """Put all files there at once, in a folder that is complete from the moment it has its name."""
+    for dest in names(target):
+        if dest.exists():
+            # Finderなどが足す隠しファイルは、本人の変更ではないので数えない。
+            found = {p.name: p for p in dest.iterdir() if not p.name.startswith(".")} if dest.is_dir() else {}
+            if found.keys() == files.keys() and all(p.is_file() and p.read_bytes() == files[name] for name, p in found.items()):
+                return dest
+            continue
+        with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+            staged = Path(folder) / "pages"
+            staged.mkdir(mode=0o700)
+            for name, data in files.items():
+                _core.atomic_write_bytes(staged / name, data)
+            try:
+                staged.rename(dest)
+            except OSError:
+                if not dest.exists():
+                    raise
+                continue
+        return dest
 
 
 def is_work_dir(report_path_or_dir):
@@ -903,27 +904,42 @@ def require_verified(work, sha):
     return result
 
 
+FILES = {"html-pages": "report", "md": "report.plain.md", "visual-html": "visual-abstract.html", "visual-image": "visual-abstract.png"}
+
+
 class Delivery:
-    def __init__(self, path, title, *, verify=False):
-        self.path, self.work = path, path.parent
-        self.raw = path.read_bytes()
-        self.sha = digest(self.raw)
-        self.verification = require_verified(self.work, self.sha) if verify else None
+    """One research folder, or one manuscript on its own: what was checked, how it is laid out, what was written."""
+
+    def __init__(self, path, *, title=None, audience=None, verify=False, draft=False, body=True, spec=None):
+        self.path, self.work, self.draft = path, path.parent, draft
+        self.raw = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
+        self.sha = digest(self.raw) if self.raw else None
+        self.verification = require_verified(self.work, digest(self.raw)) if verify else None
         self.source = self.raw.decode("utf-8-sig")
-        if not self.source.strip():
-            raise ValueError("原稿が空です")
-        self.view = Report(self.source)
-        if self.view.missing:
-            raise ValueError("節リンクの移動先を確認できません")
-        self.title = title or self.view.title or path.stem
-        self.html = self.view.html(self.title)
+        self.audience = report_shape.audience_of(self.work)
+        if audience and audience != self.audience:
+            if (self.work / "intake.yaml").exists():
+                raise ValueError(f"intake.yamlの読み手は{self.audience}です。変えるときはintake.yamlのaudienceを直して検証し直してください")
+            self.audience = audience
+        self.asof = report_shape.asof_of(self.work, self.source)
+        self.view = self.visual = None
+        if body:
+            if not self.source.strip():
+                raise ValueError("原稿が空です" if path.exists() else "report.mdがありません")
+            self.view = Report(self.source)
+            if self.view.missing:
+                raise ValueError("節リンクの移動先を確認できません")
+            self.title = title or self.view.title or path.stem
+        if spec:
+            self.visual = visual_abstract.parse(spec.read_text(encoding="utf-8-sig"), audience=self.audience, asof=self.asof)
+            self.visual_sha = digest(spec.read_bytes())
         self.file = self.work / "delivery-manifest.json"
         self.manifest = research_bridge.read_json(self.file) if self.file.exists() else {}
         if self.manifest.get("source_sha256") != self.sha:
             self.manifest.pop("gdoc", None)
             self.manifest["outputs"] = {}
         self.manifest.setdefault("outputs", {})
-        self.manifest.update(source_sha256=self.sha, reference_date=reference_date(self.source),
+        self.manifest.update(source_sha256=self.sha, reference_date=self.asof,
                              rendered_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
         self.results = {}
 
@@ -935,48 +951,91 @@ class Delivery:
         self.manifest["outputs"][kind] = entry
         self.save()
 
-    def local(self, kind, data, out=None, *, tmp=None, **extra):
-        target = out or (self.path if kind == "md" else self.work / ("report." + kind))
+    def target(self, kind, out):
+        """Where an output goes. The manuscript and the record are never a destination."""
+        target = out or (self.path if kind == "md" and not self.view.figures else self.work / FILES.get(kind, "report." + kind))
         target = target.expanduser().absolute()
         target = target.parent.resolve() / target.name
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if target.resolve() == self.file or (target.resolve() == self.path and kind != "md"):
+        inputs = {self.file, self.work / visual_abstract.FILE} | ({self.path} if kind != "md" or self.view.figures else set())
+        if target.resolve() in inputs:
             raise ValueError("出力先に原稿や変換記録を指定できません")
-        if kind == "pdf":
-            previous = self.manifest["outputs"].get("pdf", {})
-            retry_landscape = (previous.get("verification", "").endswith("-portrait-fallback")
-                               and bool(browser() or shutil.which("weasyprint")))
-            if (not retry_landscape and previous.get("source_sha256") == self.sha and Path(previous.get("path", "")) == target
-                    and not target.is_symlink() and target.is_file() and digest(target.read_bytes()) == previous.get("sha256")):
-                self.record(kind, previous)
-                return
-            if data is None:
-                data, extra["verification"] = print_pdf(self.view, self.html, tmp)
-        # Publish exclusively. A changed or untracked destination is never replaced, even on a retry.
-        for serial in range(1, 10000):
-            dest = target if serial == 1 else target.with_name(f"{target.stem}-{serial}{target.suffix}")
-            if dest.is_symlink():
-                raise ValueError("リンク先には保存しません")
-            if dest.exists():
-                if dest.is_file() and dest.read_bytes() == data:
-                    break
-                continue
-            with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
-                staged = Path(folder) / "output"
-                _core.atomic_write_bytes(staged, data)
-                try:
-                    publish(staged, dest)
-                except FileExistsError:
-                    continue
-            break
-        else:
-            raise ValueError("利用可能な別名がありません")
+        return target
+
+    def local(self, kind, data, out=None, **extra):
+        dest = publish_file(self.target(kind, out), data)
         self.record(kind, dict(path=str(dest), sha256=digest(data), source_sha256=self.sha, **extra))
+
+    def kept(self, kind, page):
+        """An earlier output made from the same page, if nobody has changed it since. PDF and PNG take a browser to make."""
+        entry = self.manifest["outputs"].get(kind, {})
+        path = Path(entry.get("path", ""))
+        same = entry.get("page_sha256") == digest(page.encode()) and path.is_file() and not path.is_symlink()
+        return entry if same and digest(path.read_bytes()) == entry.get("sha256") else None
+
+    def layout(self, *, plain=False):
+        return report_html.Layout(self.view, title=self.title, audience=self.audience, asof=self.asof, draft=self.draft, plain=plain)
+
+    def single(self, *, plain=False):
+        return self.layout(plain=plain).single()
+
+    def markdown(self, out):
+        """The manuscript itself. One with figures is written again with tables in their place, for a reader without this renderer."""
+        self.local("md", figures.as_tables(self.source).encode() if self.view.figures else self.raw, out)
+
+    def pdf(self, out, tmp):
+        page, target = self.single(), self.target("pdf", out)
+        kept = self.kept("pdf", page)
+        better = kept and kept.get("verification", "").endswith("-portrait-fallback") and (headless.browser() or shutil.which("weasyprint"))
+        if kept and not better and Path(kept["path"]) == target:
+            self.record("pdf", kept)
+            return
+        data, check = print_pdf(self.view, self.single, tmp)
+        self.local("pdf", data, out, page_sha256=digest(page.encode()), verification=check)
+
+    def sheet(self, kinds):
+        """The one-page abstract as {kind: bytes}, with the page they were made from."""
+        size = visual_abstract.fit(self.visual) if headless.browser() else None
+        if size is None and "visual-image" in kinds:
+            raise ValueError(headless.MISSING)
+        page = visual_abstract.compose(self.visual, fit=size or 1, draft=self.draft)
+        made = {"visual-html": page.encode()}
+        if "visual-image" in kinds:
+            kept = self.kept("visual-image", page)
+            made["visual-image"] = Path(kept["path"]).read_bytes() if kept else visual_abstract.photograph(page)
+        details = dict(source_sha256=self.visual_sha, page_sha256=digest(page.encode()), fit=size or "未確認（ブラウザーなし）")
+        return {kind: made[kind] for kind in kinds}, details
+
+    def visuals(self, kinds, out):
+        made, details = self.sheet(kinds)
+        for kind, data in made.items():
+            dest = publish_file(self.target(kind, out and out / FILES[kind] if out and (out.is_dir() or len(kinds) > 1) else out), data)
+            self.record(kind, dict(path=str(dest), sha256=digest(data), **details))
+
+    def pages(self, out, kinds):
+        """The report as a folder of pages. The one-page abstract goes in the same folder when it is made together."""
+        made, details = self.sheet(kinds) if kinds else ({}, {})
+        labels = {"visual-html": "1枚で見る", "visual-image": "1枚図の画像"}
+        extras = [(FILES[kind], labels[kind]) for kind in made]
+        gates = (self.verification or {}).get("gates", {})
+        records = research_log.page(self.work, gates, self.source) if (self.work / "ledger").is_dir() else ""
+        pages = self.layout().pages(records, extras=extras)
+        if "visual-html" in made:
+            back = '<a href="index.html">本文を読む</a>'
+            made["visual-html"] = visual_abstract.compose(self.visual, fit=details["fit"] if isinstance(details["fit"], (int, float)) else 1,
+                                                          draft=self.draft, back=back).encode()
+        files = {name: page.encode() for name, page in pages.items()} | {FILES[kind]: data for kind, data in made.items()}
+        report_html.check_links(files)
+        dest = publish_folder(self.target("html-pages", out), files)
+        hashes = {name: digest(data) for name, data in files.items()}
+        self.record("html-pages", dict(path=str(dest / "index.html"), folder=str(dest), files=hashes, source_sha256=self.sha))
+        for kind in made:
+            self.record(kind, dict(path=str(dest / FILES[kind]), sha256=hashes[FILES[kind]], **details))
 
     def google_fallback(self, prepared, verify_id, *, claude_runtime=False):
         self.local("gdoc.md", prepared.encode())
         if "html" not in self.results:
-            self.local("html", self.html.encode())
+            self.local("html", self.single().encode())
         markdown = Path(self.results["gdoc.md"]["path"]).name
         html = Path(self.results["html"]["path"]).name
         reason = ("Claude環境ではGoogleドキュメントを直接作成せず、" if claude_runtime else
@@ -1030,10 +1089,17 @@ class Delivery:
             raise ValueError(reason + self.google_fallback(prepared, args.verify_doc_id)) from exc
 
 
-def main():
+ALIASES = {"pages": "html-pages", "ページ別": "html-pages", "markdown": "md", "マークダウン": "md", "google-doc": "gdoc", "googledoc": "gdoc",
+           "googleドキュメント": "gdoc", "グーグルドキュメント": "gdoc"}
+VISUALS = {"html": ["visual-html"], "image": ["visual-image"], "both": ["visual-html", "visual-image"], None: []}
+
+
+def arguments():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("source", type=Path)
-    parser.add_argument("--format", action="append", default=[])
+    parser.add_argument("source", type=Path, help="調査フォルダ、report.md、visual-abstract.jsonのどれか")
+    parser.add_argument("--format", action="append", default=[], help="本文の形式：html-pages（既定）、html、pdf、md、gdoc。読点でつなげて複数も可")
+    parser.add_argument("--visual", choices=("html", "image", "both"), help="1枚図の形式。--formatを付けなければ1枚図だけを作る")
+    parser.add_argument("--audience", choices=tuple(report_shape.AUDIENCES), help="intake.yamlのない原稿の読み手")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--title")
     parser.add_argument("--folder-id")
@@ -1045,39 +1111,61 @@ def main():
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--allow-unverified", action="store_true", help="未検証の作業原稿を試しに変換する")
     args = parser.parse_args()
-    aliases = {"markdown": "md", "マークダウン": "md", "google-doc": "gdoc", "googledoc": "gdoc",
-               "googleドキュメント": "gdoc", "グーグルドキュメント": "gdoc"}
-    names = ("".join(part.lower().split()) for raw in args.format or ["html"]
-             for part in unicodedata.normalize("NFKC", raw).split(","))
-    formats = list(dict.fromkeys(aliases.get(name, name) for name in names))
-    if set(formats) - {"html", "pdf", "md", "gdoc"}:
-        parser.error("--format html|md|pdf|gdoc を指定してください")
-    if args.verify_doc_id is not None and "gdoc" not in formats:
+    alone = args.source.suffix.lower() == ".json"
+    # claude.aiの会話では、フォルダを開けず、渡したファイルを1つずつ見る。
+    usual = [] if args.visual or alone else ["html" if Path("/mnt/skills").is_dir() else "html-pages"]
+    names = ("".join(part.lower().split()) for raw in args.format or usual
+             for part in re.split("[,、]", unicodedata.normalize("NFKC", raw)))
+    args.format = list(dict.fromkeys(ALIASES.get(name, name) for name in names))
+    if set(args.format) - {"html-pages", "html", "pdf", "md", "gdoc"}:
+        parser.error("--format html-pages|html|md|pdf|gdoc を指定してください")
+    if args.verify_doc_id is not None and "gdoc" not in args.format:
         parser.error("--verify-doc-idには--format gdocが必要です")
+    if alone and args.format:
+        parser.error("1枚図の原稿から作れるのは--visual html|image|bothだけです")
+    args.visual = VISUALS["both" if alone and not args.visual else args.visual]
+    return args
+
+
+def main():
+    args = arguments()
     source = args.source.expanduser()
     path = source.resolve()
-    verify = not args.allow_unverified and (is_work_dir(source) or is_work_dir(path))
+    work = is_work_dir(source) or is_work_dir(path)
+    verify = work and not args.allow_unverified
     if path.is_dir():
         path = path / "report.md"
+    spec = path if path.suffix.lower() == ".json" else path.with_name(visual_abstract.FILE)
+    path = path.with_name("report.md") if path == spec else path
     delivery, error = None, ""
     try:
-        if source.is_symlink() or path.is_symlink() or not path.is_file() or path.suffix.lower() != ".md":
+        if source.is_symlink() or path.is_symlink() or path.suffix.lower() != ".md" or args.format and not path.is_file():
             raise ValueError("report.mdまたは原稿のあるフォルダを指定してください")
+        if args.visual and (spec.is_symlink() or not spec.is_file()):
+            raise ValueError(f"1枚図の原稿{visual_abstract.FILE}がありません")
+        if args.visual and work and spec.name != visual_abstract.FILE:
+            raise ValueError(f"調査フォルダの1枚図は、原稿の名前を{visual_abstract.FILE}にします")
         with _core.topic_lock(path.parent / ".delivery.lock", timeout=120):
-            delivery = Delivery(path, args.title, verify=verify)
+            delivery = Delivery(path, title=args.title, audience=args.audience, verify=verify, draft=work and not verify,
+                                body=bool(args.format), spec=spec if args.visual else None)
             with tempfile.TemporaryDirectory(dir=path.parent) as directory:
-                tmp = Path(directory)
-                for kind in formats:
-                    out = args.out
-                    if out and (out.is_dir() or len(formats) > 1):
-                        out = out / ("report." + kind)
-                    if kind == "md":
-                        delivery.local(kind, delivery.raw, out)
+                tmp, several = Path(directory), len(args.format) + bool(args.visual) > 1
+
+                def out(kind):
+                    return args.out / FILES.get(kind, "report." + kind) if args.out and (args.out.is_dir() or several) else args.out
+
+                for kind in args.format:
+                    if kind == "html-pages":
+                        delivery.pages(out(kind), args.visual)
                     elif kind == "html":
-                        delivery.local(kind, delivery.html.encode(), out)
+                        delivery.local(kind, delivery.single().encode(), out(kind))
                     elif kind == "pdf":
-                        delivery.local(kind, None, out, tmp=tmp)
-                if "gdoc" in formats:
+                        delivery.pdf(out(kind), tmp)
+                    elif kind == "md":
+                        delivery.markdown(out(kind))
+                if args.visual and "html-pages" not in args.format:
+                    delivery.visuals(args.visual, args.out)
+                if "gdoc" in args.format:
                     delivery.google(args, tmp)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError, AttributeError) as exc:
         error = str(exc) if isinstance(exc, ValueError) else "変換に失敗しました。出力先と使用するコマンドの状態を確認してください"
@@ -1088,7 +1176,7 @@ def main():
         print(error, file=sys.stderr)
     if args.json:
         payload = dict(ok=not error, outputs=outputs, error=error,
-                       missing_anchors=delivery.view.missing if delivery else [])
+                       missing_anchors=delivery.view.missing if delivery and delivery.view else [])
         if delivery and delivery.verification:
             payload["pubmed_live_verify"] = ((delivery.verification.get("gates") or {}).get("bibliography") or {}).get("pubmed_live_verify")
         print(json.dumps(payload, ensure_ascii=False))
@@ -1102,5 +1190,5 @@ def main():
 
 if __name__ == "__main__":
     os.umask(0o077)
-    report_lint.utf8_console()
+    _core.ensure_utf8_stdio()
     sys.exit(main())

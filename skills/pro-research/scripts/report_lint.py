@@ -6,6 +6,9 @@ import re
 import sys
 import unicodedata
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _core
+
 HINTS = {
     "正本": "管理元", "上流": "取り込み元", "下流": "利用先", "深掘り": "詳しく調べる",
     "結論から言うと": "前置きを省く", "重要なのは": "判断条件を書く", "本質的": "対象を特定する",
@@ -71,6 +74,18 @@ def prose(line):
     return mask_destinations(INLINE.sub(lambda m: "\0" * len(m[0]), line))
 
 
+def is_sources_heading(raw_heading):
+    text = normalized(raw_heading)[0]
+    if REFERENCES.match(text):
+        return True
+    stated = re.search(r"<!--\s*role\s*:\s*([^>]*?)\s*-->", raw_heading)
+    if stated:
+        roles = tuple(name.strip() for name in stated[1].split(",") if name.strip())
+        return roles == ("sources",)
+    clean = re.sub(r"^(?:第?\d+(?:\.\d+)*[.．、節)）\s]*\s*)", "", text).strip(" #")
+    return bool(re.fullmatch(r"(?:主な)?(?:出典|参考文献|参照資料|資料一覧)|References", clean, re.I))
+
+
 def style_issues(text):
     fence = None
     references = False
@@ -85,7 +100,7 @@ def style_issues(text):
             start = number
             continue
         if heading := re.match(r"^ {0,3}#{1,2}\s+(.+)", raw):
-            references = bool(REFERENCES.match(normalized(heading[1])[0]))
+            references = is_sources_heading(heading[1])
         line = prose(raw)
         # URLの隣の空白を消すとリンクが壊れ、URLの中の文字は直せない。
         text_only = re.sub(r"https?://[!-;=?-~]+", lambda m: "\0" * len(m[0]), line)
@@ -105,7 +120,7 @@ def style_issues(text):
 
 
 def table_issues(text):
-    # 見出しより列の多い行は、どの変換でも右端の値が黙って消える。
+    # 見出しより列の多い行は右端の値が、少ない行は縦棒の書き忘れでずれた値が、どの変換でも黙って通る。
     fence, above, width = None, "", 0
     for number, raw in enumerate(text.splitlines(), 1):
         if fence or (opening := FENCE.match(raw)):
@@ -115,8 +130,9 @@ def table_issues(text):
             width = 0
         elif not width:
             width = len(cells(raw)) if table_head(above, raw) else 0
-        elif len(cells(raw)) > width:
-            yield (f"{number}:1: table: 見出しは{width}列、この行は{len(cells(raw))}列で、右端の値が消えます。"
+        elif (count := len(cells(raw))) != width:
+            effect = "右端の値が消えます" if count > width else "値が別の列に入ります"
+            yield (f"{number}:1: table: 見出しは{width}列、この行は{count}列で、{effect}。"
                    "列をそろえ、文字の縦棒は\\|と書いてください")
         above = raw
 
@@ -244,9 +260,8 @@ def drug_issues(text, *, check_drugs=True):
             continue
         heading = re.match(r"^ {0,3}(#{1,6})\s+(.+)", raw)
         if heading:
-            title = normalized(heading[2])[0]
             if len(heading[1]) <= 2:
-                references = bool(REFERENCES.match(title))
+                references = is_sources_heading(heading[2])
         if raw.strip():
             tagged = bool(PROMPT.search(raw))
         if check_drugs:
@@ -307,23 +322,18 @@ def lint(text, check_drugs=None):
     yield from question_issues(text)
 
 
-def utf8_console():
-    # Windowsのcp932の端末でも、記号や異体字で止まらない。
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
     parser.add_argument("--profile", choices=("medical", "procurement", "exploratory"))
+    parser.add_argument("--audience", choices=("general", "technical", "medical"))
     switches = parser.add_mutually_exclusive_group()
     switches.add_argument("--check-drugs", action="store_true")
     switches.add_argument("--no-drug-check", action="store_true")
     args = parser.parse_args()
     text = args.report.read_text(encoding="utf-8-sig")
-    medical = args.check_drugs or args.profile == "medical" or (args.profile is None and bool(MEDICAL.search(text)))
+    medical = (args.check_drugs or args.profile == "medical" or args.audience == "medical"
+               or (args.profile is None and args.audience is None and bool(MEDICAL.search(text))))
     issues = list(lint(text, medical and not args.no_drug_check))
     for issue in issues:
         print(issue)
@@ -331,5 +341,5 @@ def main():
 
 
 if __name__ == "__main__":
-    utf8_console()
+    _core.ensure_utf8_stdio()
     sys.exit(main())
